@@ -1,0 +1,20 @@
+# Rust
+/pc-agent/target/
+/pc-agent/.cargo/config.toml
+**/*.rs.bk
+
+# Android / Gradle
+/android-app/.gradle/
+/android-app/local.properties
+/android-app/build/
+/android-app/app/build/
+/android-app/.idea/
+*.keystore
+*.jks
+
+# Local runtime state / secrets
+*.pem
+*.key
+*.token
+paired_devices.json
+.env

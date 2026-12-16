@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Multi-layered soft LED bloom -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M66.73,43.27 A18,18 0 1,1 41.27,43.27"
+        android:strokeWidth="13.5"
+        android:strokeLineCap="round"
+        android:strokeColor="#1022C55E" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M66.73,43.27 A18,18 0 1,1 41.27,43.27"
+        android:strokeWidth="10.0"
+        android:strokeLineCap="round"
+        android:strokeColor="#1F22C55E" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,32.5 L54,51.5"
+        android:strokeWidth="13.5"
+        android:strokeLineCap="round"
+        android:strokeColor="#1038BDF8" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,32.5 L54,51.5"
+        android:strokeWidth="10.0"
+        android:strokeLineCap="round"
+        android:strokeColor="#2238BDF8" />
+
+    <!-- Main power ring with smooth emerald -> cyan gradient -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M66.73,43.27 A18,18 0 1,1 41.27,43.27"
+        android:strokeWidth="5.6"
+        android:strokeLineCap="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:startX="30"
+                android:startY="32"
+                android:endX="78"
+                android:endY="80"
+                android:type="linear">
+                <item android:color="#FF4ADE80" android:offset="0.0" />
+                <item android:color="#FF22C55E" android:offset="0.5" />
+                <item android:color="#FF38BDF8" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Main illuminated vertical power stem -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,32.5 L54,51.5"
+        android:strokeWidth="5.6"
+        android:strokeLineCap="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:startX="54"
+                android:startY="27"
+                android:endX="54"
+                android:endY="57"
+                android:type="linear">
+                <item android:color="#FFECFEFF" android:offset="0.0" />
+                <item android:color="#FF4ADE80" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

@@ -1,0 +1,179 @@
+package com.pcon.app.model
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+
+@Serializable
+enum class PowerAction(
+    val wireName: String,
+    val label: String,
+    val isDestructive: Boolean,
+    val supportsTimer: Boolean
+) {
+    @SerialName("shutdown")
+    SHUTDOWN("shutdown", "Shutdown", true, true),
+
+    @SerialName("force_shutdown")
+    FORCE_SHUTDOWN("force_shutdown", "Force Off", true, true),
+
+    @SerialName("restart")
+    RESTART("restart", "Restart", true, true),
+
+    @SerialName("restart_uefi")
+    RESTART_UEFI("restart_uefi", "BIOS / UEFI", true, true),
+
+    @SerialName("sleep")
+    SLEEP("sleep", "Sleep", false, true),
+
+    @SerialName("hibernate")
+    HIBERNATE("hibernate", "Hibernate", false, true),
+
+    @SerialName("lock")
+    LOCK("lock", "Lock", false, true),
+
+    @SerialName("cancel_shutdown")
+    CANCEL_SHUTDOWN("cancel_shutdown", "Cancel Timer", false, false);
+}
+
+@Serializable
+enum class WanWakeMode(val label: String) {
+    NONE("LAN Only (Default)"),
+    ROUTER_WOW("Router Wake-on-WAN (DDNS + UDP)"),
+    WOL_RELAY("Home Relay (pcon-wol-relay over Tailscale)")
+}
+
+@Serializable
+data class PcProfile(
+    val id: String,
+    val name: String,
+    val lanHost: String,
+    val wanHost: String = "",
+    val port: Int = 51820,
+    val macAddress: String,
+    val broadcastAddress: String = "255.255.255.255",
+    val certFingerprintSha256: String,
+    val deviceId: String,
+    val keyAlias: String,
+    val wanWakeMode: WanWakeMode = WanWakeMode.NONE,
+    val wanWolHost: String = "",
+    val wanWolPort: Int = 9,
+    val wanRelayCertFingerprint: String = "",
+    val requireBiometrics: Boolean = false
+)
+
+enum class ConnectionRoute(val label: String) {
+    LAN("Online · LAN"),
+    WAN("Online · WAN"),
+    OFFLINE("Offline")
+}
+
+data class PcLiveState(
+    val route: ConnectionRoute = ConnectionRoute.OFFLINE,
+    val status: StatusResponse? = null,
+    val discoveredLanIp: String? = null,
+    val isChecking: Boolean = false,
+    val lastMessage: String? = null
+)
+
+// --- Wire DTOs matching pcon-protocol (Rust) ---
+
+@Serializable
+data class PairingQrPayload(
+    val v: Int = 1,
+    val name: String,
+    val host: String,
+    val wan: String? = null,
+    val port: Int = 51820,
+    val mac: String,
+    val bcast: String = "255.255.255.255",
+    val fp: String,
+    val tok: String
+)
+
+@Serializable
+data class PairRequest(
+    @SerialName("pairing_token") val pairingToken: String,
+    @SerialName("device_name") val deviceName: String,
+    @SerialName("public_key_spki_b64") val publicKeySpkiB64: String
+)
+
+@Serializable
+data class PowerCapabilities(
+    val sleep: Boolean = true,
+    val hibernate: Boolean = true,
+    @SerialName("uefi_restart") val uefiRestart: Boolean = true,
+    @SerialName("dry_run") val dryRun: Boolean = false
+)
+
+@Serializable
+data class PairResponse(
+    @SerialName("device_id") val deviceId: String,
+    @SerialName("pc_name") val pcName: String,
+    val mac: String,
+    val broadcast: String,
+    @SerialName("wan_host") val wanHost: String? = null,
+    val capabilities: PowerCapabilities = PowerCapabilities()
+)
+
+@Serializable
+data class PingResponse(
+    val ok: Boolean,
+    val app: String,
+    val version: Int
+)
+
+@Serializable
+data class PendingAction(
+    val action: PowerAction,
+    @SerialName("execute_at_unix") val executeAtUnix: Long,
+    @SerialName("remaining_seconds") val remainingSeconds: Long,
+    @SerialName("requested_by") val requestedBy: String
+)
+
+@Serializable
+data class StatusResponse(
+    @SerialName("pc_name") val pcName: String,
+    @SerialName("uptime_seconds") val uptimeSeconds: Long,
+    val version: String,
+    @SerialName("dry_run") val dryRun: Boolean = false,
+    val capabilities: PowerCapabilities = PowerCapabilities(),
+    @SerialName("pending_action") val pendingAction: PendingAction? = null
+)
+
+@Serializable
+data class PowerRequest(
+    val action: PowerAction,
+    @SerialName("delay_seconds") val delaySeconds: Long = 0,
+    val message: String? = null
+)
+
+@Serializable
+data class PowerResponse(
+    val ok: Boolean,
+    val action: PowerAction,
+    val scheduled: Boolean,
+    @SerialName("delay_seconds") val delaySeconds: Long,
+    @SerialName("dry_run") val dryRun: Boolean = false,
+    val detail: String
+)
+
+@Serializable
+data class WakeRequest(
+    val mac: String,
+    val broadcast: String? = null,
+    val port: Int = 9
+)
+
+@Serializable
+data class WakeResponse(
+    val ok: Boolean,
+    val mac: String,
+    val broadcast: String,
+    val port: Int
+)
+
+@Serializable
+data class ErrorResponse(
+    val error: String,
+    val code: String
+)

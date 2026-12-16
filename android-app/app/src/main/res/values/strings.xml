@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">PCON</string>
+    <string name="tile_wake_label">Wake PC (PCON)</string>
+</resources>
