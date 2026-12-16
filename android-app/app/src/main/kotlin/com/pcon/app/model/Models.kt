@@ -58,7 +58,8 @@ data class PcProfile(
     val wanWolHost: String = "",
     val wanWolPort: Int = 9,
     val wanRelayCertFingerprint: String = "",
-    val requireBiometrics: Boolean = false
+    val requireBiometrics: Boolean = false,
+    val hideNetworkInfo: Boolean = false
 )
 
 enum class ConnectionRoute(val label: String) {

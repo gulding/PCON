@@ -77,6 +77,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -538,6 +539,22 @@ private fun TacticalHeroCard(
     val hostIp = live.discoveredLanIp ?: profile.lanHost
     val hostnameSub = live.status?.pcName?.takeIf { it.isNotBlank() && it != profile.name }
 
+    // 5-second auto-hiding peek state when Privacy Mode ("Hide IP & MAC") is enabled
+    var peekTrigger by remember(profile.id, profile.hideNetworkInfo) { mutableIntStateOf(0) }
+    var peekSecondsLeft by remember(profile.id, profile.hideNetworkInfo) { mutableIntStateOf(0) }
+    LaunchedEffect(peekTrigger) {
+        if (peekTrigger == 0) return@LaunchedEffect
+        val anchorMs = SystemClock.elapsedRealtime()
+        while (true) {
+            val elapsed = ((SystemClock.elapsedRealtime() - anchorMs) / 1000L).toInt()
+            val rem = (5 - elapsed).coerceAtLeast(0)
+            peekSecondsLeft = rem
+            if (rem == 0) break
+            delay(250L)
+        }
+    }
+    val showSensitiveNet = !profile.hideNetworkInfo || peekSecondsLeft > 0
+
     val serverUptime = live.status?.uptimeSeconds
     var liveUptimeSeconds by remember(serverUptime) { mutableLongStateOf(serverUptime ?: 0L) }
     LaunchedEffect(serverUptime, isOffline) {
@@ -575,18 +592,54 @@ private fun TacticalHeroCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Text(
-                        text = buildString {
-                            if (hostnameSub != null) {
-                                append(hostnameSub)
-                                append(" · ")
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(enabled = profile.hideNetworkInfo) { peekTrigger += 1 }
+                            .padding(vertical = 2.dp)
+                    ) {
+                        if (showSensitiveNet) {
+                            Text(
+                                text = buildString {
+                                    if (hostnameSub != null) {
+                                        append(hostnameSub)
+                                        append(" · ")
+                                    }
+                                    append(hostIp)
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = TextSecondaryDark
+                            )
+                            if (profile.hideNetworkInfo && peekSecondsLeft > 0) {
+                                Text(
+                                    text = "(${peekSecondsLeft}s)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = CyanAccent,
+                                    fontWeight = FontWeight.SemiBold
+                                )
                             }
-                            append(hostIp)
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = TextSecondaryDark
-                    )
+                        } else {
+                            val networkLabel = when (live.route) {
+                                ConnectionRoute.WAN -> "Protected WAN"
+                                ConnectionRoute.LAN -> "Private LAN"
+                                ConnectionRoute.OFFLINE -> "Private network"
+                            }
+                            Text(
+                                text = buildString {
+                                    if (hostnameSub != null) {
+                                        append(hostnameSub)
+                                        append(" · ")
+                                    }
+                                    append(networkLabel)
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondaryDark
+                            )
+                        }
+                    }
                 }
 
                 if (live.isChecking) {
@@ -671,12 +724,22 @@ private fun TacticalHeroCard(
                             fontFamily = FontFamily.Monospace,
                             color = TextSecondaryDark
                         )
-                    } else {
+                    } else if (showSensitiveNet) {
                         Text(
                             text = profile.macAddress,
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = FontFamily.Monospace,
                             color = TextSecondaryDark
+                        )
+                    } else {
+                        Text(
+                            text = "Network hidden · tap to peek",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondaryDark,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { peekTrigger += 1 }
+                                .padding(vertical = 2.dp)
                         )
                     }
                     if (live.status?.dryRun == true) {

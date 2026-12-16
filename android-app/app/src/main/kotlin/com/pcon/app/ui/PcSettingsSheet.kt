@@ -59,6 +59,7 @@ fun PcSettingsSheet(
     var wanWolPortText by remember(profile) { mutableStateOf(profile.wanWolPort.toString()) }
     var wanRelayFp by remember(profile) { mutableStateOf(profile.wanRelayCertFingerprint) }
     var requireBiometrics by remember(profile) { mutableStateOf(profile.requireBiometrics) }
+    var hideNetworkInfo by remember(profile) { mutableStateOf(profile.hideNetworkInfo) }
     var showUnpairConfirm by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
@@ -216,6 +217,22 @@ fun PcSettingsSheet(
                 Switch(checked = requireBiometrics, onCheckedChange = { requireBiometrics = it })
             }
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Hide IP & MAC on Home Screen", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "Clean privacy view for screenshots — tap the subtitle to peek for 5 seconds",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(checked = hideNetworkInfo, onCheckedChange = { hideNetworkInfo = it })
+            }
+
             Text(
                 text = "Pinned TLS Cert: ${profile.certFingerprintSha256.take(24)}...",
                 style = MaterialTheme.typography.labelSmall,
@@ -238,7 +255,8 @@ fun PcSettingsSheet(
                         wanWolHost = wanWolHost.trim(),
                         wanWolPort = wanWolPortText.toIntOrNull()?.coerceIn(1, 65535) ?: 9,
                         wanRelayCertFingerprint = wanRelayFp.trim().lowercase(),
-                        requireBiometrics = requireBiometrics
+                        requireBiometrics = requireBiometrics,
+                        hideNetworkInfo = hideNetworkInfo
                     )
                     onSave(updated)
                 },
