@@ -1,7 +1,11 @@
 package com.pcon.app.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,12 +13,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -23,12 +29,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Cancel
-import androidx.compose.material.icons.rounded.Computer
-import androidx.compose.material.icons.rounded.Dangerous
-import androidx.compose.material.icons.automirrored.rounded.HelpOutline
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.NightsStay
@@ -39,15 +45,18 @@ import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.WifiTethering
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -71,7 +80,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
@@ -86,15 +98,19 @@ import com.pcon.app.model.ConnectionRoute
 import com.pcon.app.model.PcLiveState
 import com.pcon.app.model.PcProfile
 import com.pcon.app.model.PowerAction
+import com.pcon.app.model.SystemTelemetry
 import com.pcon.app.ui.theme.AmberAccent
+import com.pcon.app.ui.theme.BorderSubtleDark
 import com.pcon.app.ui.theme.CyanAccent
-import com.pcon.app.ui.theme.DeepRedAccent
 import com.pcon.app.ui.theme.EmeraldAccent
 import com.pcon.app.ui.theme.IndigoAccent
 import com.pcon.app.ui.theme.OrangeAccent
 import com.pcon.app.ui.theme.PurpleAccent
 import com.pcon.app.ui.theme.RedAccent
+import com.pcon.app.ui.theme.SurfaceDark
+import com.pcon.app.ui.theme.SurfaceVariantDark
 import com.pcon.app.ui.theme.TextSecondaryDark
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -108,10 +124,12 @@ fun PconApp(
     val isPairing by vm.isPairing.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
+    var showPcDropdown by remember { mutableStateOf(false) }
     var showQrDialog by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showGuideDialog by remember { mutableStateOf(false) }
     var showTimerDialog by remember { mutableStateOf(false) }
+    var isForceMode by remember { mutableStateOf(false) }
     var pendingConfirmAction by remember { mutableStateOf<Pair<PowerAction, Long>?>(null) }
 
     LaunchedEffect(Unit) {
@@ -122,6 +140,7 @@ fun PconApp(
 
     val selectedPc = profiles.firstOrNull { it.id == selectedId } ?: profiles.firstOrNull()
     val liveState = selectedPc?.let { liveStates[it.id] } ?: PcLiveState()
+    val statusDotColor = routeAccentColor(liveState.route)
 
     fun dispatchWithOptionalBiometrics(profile: PcProfile, action: PowerAction, delaySeconds: Long) {
         if (profile.requireBiometrics && action.isDestructive && BiometricHelper.canAuthenticate(activity)) {
@@ -130,7 +149,7 @@ fun PconApp(
                 title = "Confirm ${action.label}",
                 subtitle = "Authenticate to execute ${action.label} on ${profile.name}",
                 onSuccess = { vm.triggerPowerAction(profile, action, delaySeconds) },
-                onError = { /* message handled via prompt UI */ }
+                onError = { /* handled by system BiometricPrompt UI */ }
             )
         } else {
             vm.triggerPowerAction(profile, action, delaySeconds)
@@ -142,28 +161,142 @@ fun PconApp(
         topBar = {
             TopAppBar(
                 title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Rounded.PowerSettingsNew,
-                            contentDescription = null,
-                            tint = EmeraldAccent,
-                            modifier = Modifier.size(24.dp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        // Brand mark
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .background(EmeraldAccent.copy(alpha = 0.14f))
+                                .border(1.dp, EmeraldAccent.copy(alpha = 0.45f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PowerSettingsNew,
+                                contentDescription = null,
+                                tint = EmeraldAccent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Text(
+                            text = "PCON",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
                         )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("PCON", fontWeight = FontWeight.Bold)
+
+                        // Compact PC Switcher Dropdown Pill
+                        if (selectedPc != null) {
+                            Box {
+                                Surface(
+                                    onClick = { showPcDropdown = true },
+                                    color = SurfaceDark,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, BorderSubtleDark)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(statusDotColor)
+                                        )
+                                        Text(
+                                            text = selectedPc.name,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.widthIn(max = 115.dp)
+                                        )
+                                        Icon(
+                                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                                            contentDescription = "Switch PC",
+                                            tint = TextSecondaryDark,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+
+                                DropdownMenu(
+                                    expanded = showPcDropdown,
+                                    onDismissRequest = { showPcDropdown = false },
+                                    containerColor = SurfaceDark
+                                ) {
+                                    profiles.forEach { pc ->
+                                        val pcRoute = liveStates[pc.id]?.route ?: ConnectionRoute.OFFLINE
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = pc.name,
+                                                    fontWeight = if (pc.id == selectedPc.id) FontWeight.Bold else FontWeight.Normal
+                                                )
+                                            },
+                                            leadingIcon = {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(8.dp)
+                                                        .clip(CircleShape)
+                                                        .background(routeAccentColor(pcRoute))
+                                                )
+                                            },
+                                            trailingIcon = {
+                                                if (pc.id == selectedPc.id) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Check,
+                                                        contentDescription = null,
+                                                        tint = EmeraldAccent,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
+                                            },
+                                            onClick = {
+                                                showPcDropdown = false
+                                                vm.selectPc(pc.id)
+                                            }
+                                        )
+                                    }
+                                    HorizontalDivider(color = BorderSubtleDark)
+                                    DropdownMenuItem(
+                                        text = { Text("Pair New PC", color = EmeraldAccent, fontWeight = FontWeight.SemiBold) },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Add,
+                                                contentDescription = null,
+                                                tint = EmeraldAccent,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        },
+                                        onClick = {
+                                            showPcDropdown = false
+                                            showQrDialog = true
+                                        }
+                                    )
+                                }
+                            }
+                        }
                     }
                 },
                 actions = {
                     if (selectedPc != null) {
                         IconButton(onClick = { vm.refreshSelected() }) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = "Refresh status")
+                            Icon(Icons.Rounded.Refresh, contentDescription = "Refresh status", tint = TextSecondaryDark)
                         }
                         IconButton(onClick = { showSettingsSheet = true }) {
-                            Icon(Icons.Rounded.Settings, contentDescription = "PC settings")
+                            Icon(Icons.Rounded.Settings, contentDescription = "PC settings", tint = TextSecondaryDark)
                         }
                     }
                     IconButton(onClick = { showGuideDialog = true }) {
-                        Icon(Icons.AutoMirrored.Rounded.HelpOutline, contentDescription = "Setup guide")
+                        Icon(
+                            Icons.AutoMirrored.Rounded.HelpOutline,
+                            contentDescription = "Setup guide",
+                            tint = TextSecondaryDark
+                        )
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -181,131 +314,61 @@ fun PconApp(
                 onGuideClick = { showGuideDialog = true }
             )
         } else {
+            val isOnline = liveState.route != ConnectionRoute.OFFLINE
+            val caps = liveState.status?.capabilities
+
             Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(padding)
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // PC Switcher Row
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    items(profiles, key = { it.id }) { pc ->
-                        FilterChip(
-                            selected = pc.id == selectedPc.id,
-                            onClick = { vm.selectPc(pc.id) },
-                            label = { Text(pc.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                            leadingIcon = {
-                                Icon(Icons.Rounded.Computer, null, modifier = Modifier.size(16.dp))
-                            }
-                        )
-                    }
-                    item {
-                        AssistChip(
-                            onClick = { showQrDialog = true },
-                            label = { Text("Pair PC") },
-                            leadingIcon = {
-                                Icon(Icons.Rounded.Add, null, modifier = Modifier.size(16.dp))
-                            }
-                        )
-                    }
-                }
-
-                // Hero Status Card
-                PcStatusCard(
+                // 1. Tactical Hero Card (Status + Live CPU/RAM Telemetry + Offline Wake CTA + Timer Banner)
+                TacticalHeroCard(
                     profile = selectedPc,
                     live = liveState,
+                    onWakeClick = { vm.wakePc(selectedPc) },
                     onCancelTimer = {
                         vm.triggerPowerAction(selectedPc, PowerAction.CANCEL_SHUTDOWN, 0L)
                     }
                 )
 
-                // Big Wake PC Hero Button (LAN WoL + Configured WAN Wake)
-                Button(
-                    onClick = { vm.wakePc(selectedPc) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(58.dp),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = EmeraldAccent,
-                        contentColor = Color(0xFF04220F)
-                    )
-                ) {
-                    Icon(Icons.Rounded.PowerSettingsNew, contentDescription = null)
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Text(
-                        text = if (liveState.route == ConnectionRoute.OFFLINE) {
-                            "Wake ${selectedPc.name}"
-                        } else {
-                            "Send Wake-on-LAN Packet"
-                        },
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-
-                // Power Control Actions Section
-                val isOnline = liveState.route != ConnectionRoute.OFFLINE
-                val caps = liveState.status?.capabilities
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Power Controls",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    if (!isOnline) {
-                        Text(
-                            text = "PC offline — wake first",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = TextSecondaryDark
-                        )
-                    }
-                }
-
-                // 2-Column Action Grid
+                // 2. Compact 2x3 Radial-Glow Power Controls Grid
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        PowerActionCard(
-                            title = "Sleep",
-                            subtitle = "Low-power suspend",
-                            icon = Icons.Rounded.Bedtime,
-                            accent = CyanAccent,
-                            enabled = isOnline && (caps?.sleep != false),
-                            modifier = Modifier.weight(1f),
-                            onClick = { dispatchWithOptionalBiometrics(selectedPc, PowerAction.SLEEP, 0L) }
-                        )
-                        PowerActionCard(
+                        TacticalActionTile(
                             title = "Lock",
-                            subtitle = "Lock Windows screen",
+                            subtitle = "Instant",
                             icon = Icons.Rounded.Lock,
                             accent = IndigoAccent,
                             enabled = isOnline,
                             modifier = Modifier.weight(1f),
                             onClick = { dispatchWithOptionalBiometrics(selectedPc, PowerAction.LOCK, 0L) }
                         )
+                        TacticalActionTile(
+                            title = "Sleep",
+                            subtitle = "Suspend",
+                            icon = Icons.Rounded.Bedtime,
+                            accent = CyanAccent,
+                            enabled = isOnline && (caps?.sleep != false),
+                            modifier = Modifier.weight(1f),
+                            onClick = { dispatchWithOptionalBiometrics(selectedPc, PowerAction.SLEEP, 0L) }
+                        )
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        PowerActionCard(
+                        TacticalActionTile(
                             title = "Hibernate",
-                            subtitle = if (caps?.hibernate == false) "Disabled in OS" else "Save state to disk",
+                            subtitle = if (caps?.hibernate == false) "Disabled" else "Disk state",
                             icon = Icons.Rounded.NightsStay,
                             accent = PurpleAccent,
                             enabled = isOnline && (caps?.hibernate != false),
                             modifier = Modifier.weight(1f),
                             onClick = { dispatchWithOptionalBiometrics(selectedPc, PowerAction.HIBERNATE, 0L) }
                         )
-                        PowerActionCard(
+                        TacticalActionTile(
                             title = "Restart",
                             subtitle = "Clean reboot",
                             icon = Icons.Rounded.RestartAlt,
@@ -317,49 +380,48 @@ fun PconApp(
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        PowerActionCard(
-                            title = "Shutdown",
-                            subtitle = "Power off PC",
-                            icon = Icons.Rounded.PowerSettingsNew,
-                            accent = RedAccent,
-                            enabled = isOnline,
-                            modifier = Modifier.weight(1f),
-                            onClick = { pendingConfirmAction = PowerAction.SHUTDOWN to 0L }
-                        )
-                        PowerActionCard(
-                            title = "Force Off",
-                            subtitle = "Close apps & power off",
-                            icon = Icons.Rounded.Dangerous,
-                            accent = DeepRedAccent,
-                            enabled = isOnline,
-                            modifier = Modifier.weight(1f),
-                            onClick = { pendingConfirmAction = PowerAction.FORCE_SHUTDOWN to 0L }
-                        )
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        PowerActionCard(
+                        TacticalActionTile(
                             title = "BIOS / UEFI",
-                            subtitle = "Reboot to firmware",
+                            subtitle = "Firmware",
                             icon = Icons.Rounded.Memory,
                             accent = OrangeAccent,
                             enabled = isOnline,
                             modifier = Modifier.weight(1f),
                             onClick = { pendingConfirmAction = PowerAction.RESTART_UEFI to 0L }
                         )
-                        PowerActionCard(
-                            title = "Schedule Timer",
-                            subtitle = "Delayed off / sleep",
-                            icon = Icons.Rounded.Schedule,
+                        TacticalActionTile(
+                            title = "Wake",
+                            subtitle = "Magic packet",
+                            icon = Icons.Rounded.WifiTethering,
                             accent = EmeraldAccent,
-                            enabled = isOnline,
+                            enabled = true,
                             modifier = Modifier.weight(1f),
-                            onClick = { showTimerDialog = true }
+                            onClick = { vm.wakePc(selectedPc) }
                         )
                     }
                 }
 
-                Spacer(modifier = Modifier.height(16.dp))
+                // 3. 1-Tap Quick Shutdown Timer Strip
+                QuickTimerStrip(
+                    enabled = isOnline,
+                    onQuickSchedule = { mins ->
+                        dispatchWithOptionalBiometrics(selectedPc, PowerAction.SHUTDOWN, mins * 60L)
+                    },
+                    onCustomClick = { showTimerDialog = true }
+                )
+
+                // 4. Full-Width Critical Power Dock (Graceful | Force switch + Draggable Slider)
+                CriticalPowerDock(
+                    enabled = isOnline,
+                    isForceMode = isForceMode,
+                    onModeChange = { isForceMode = it },
+                    onSlideConfirmed = {
+                        val action = if (isForceMode) PowerAction.FORCE_SHUTDOWN else PowerAction.SHUTDOWN
+                        dispatchWithOptionalBiometrics(selectedPc, action, 0L)
+                    }
+                )
+
+                Spacer(modifier = Modifier.height(6.dp))
             }
         }
     }
@@ -369,9 +431,7 @@ fun PconApp(
             isPairing = isPairing,
             onDismiss = { showQrDialog = false },
             onQrPayloadDetected = { raw ->
-                vm.pairFromQrText(raw) {
-                    showQrDialog = false
-                }
+                vm.pairFromQrText(raw) { showQrDialog = false }
             }
         )
     }
@@ -413,7 +473,7 @@ fun PconApp(
             onDismissRequest = { pendingConfirmAction = null },
             title = { Text("Confirm ${action.label}") },
             text = {
-                Text("Are you sure you want to send '${action.label}' to ${selectedPc.name}?")
+                Text("Send '${action.label}' to ${selectedPc.name}?")
             },
             confirmButton = {
                 Button(
@@ -421,9 +481,9 @@ fun PconApp(
                         pendingConfirmAction = null
                         dispatchWithOptionalBiometrics(selectedPc, action, delaySec)
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = RedAccent)
+                    colors = ButtonDefaults.buttonColors(containerColor = AmberAccent, contentColor = Color(0xFF1F1200))
                 ) {
-                    Text(action.label)
+                    Text(action.label, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
@@ -431,6 +491,570 @@ fun PconApp(
                     Text("Cancel")
                 }
             }
+        )
+    }
+}
+
+@Composable
+private fun TacticalHeroCard(
+    profile: PcProfile,
+    live: PcLiveState,
+    onWakeClick: () -> Unit,
+    onCancelTimer: () -> Unit
+) {
+    val badgeColor = routeAccentColor(live.route)
+    val isOffline = live.route == ConnectionRoute.OFFLINE
+    val hostIp = live.discoveredLanIp ?: profile.lanHost
+    val hostnameSub = live.status?.pcName?.takeIf { it.isNotBlank() && it != profile.name }
+
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+        border = BorderStroke(1.dp, BorderSubtleDark)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // Header Row: PC Name + Live Route Pill
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Top
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = profile.name,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = buildString {
+                            if (hostnameSub != null) {
+                                append(hostnameSub)
+                                append(" · ")
+                            }
+                            append(hostIp)
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = TextSecondaryDark
+                    )
+                }
+
+                if (live.isChecking) {
+                    CircularProgressIndicator(
+                        modifier = Modifier
+                            .padding(top = 4.dp)
+                            .size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = badgeColor
+                    )
+                } else {
+                    Surface(
+                        color = badgeColor.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.45f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(badgeColor)
+                            )
+                            Text(
+                                text = live.route.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = badgeColor,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Offline Expanded Hero Wake CTA
+            AnimatedVisibility(visible = isOffline) {
+                Button(
+                    onClick = onWakeClick,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                    shape = RoundedCornerShape(13.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = EmeraldAccent,
+                        contentColor = Color(0xFF04220F)
+                    )
+                ) {
+                    Icon(Icons.Rounded.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Wake ${profile.name}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            // Live CPU & RAM Telemetry Bars (when Online and supported by pcon-agent v0.2+)
+            val telemetry = live.status?.telemetry
+            if (!isOffline && telemetry != null) {
+                TelemetryRow(telemetry = telemetry)
+            }
+
+            // Compact Metadata Footer: Uptime, MAC, TLS badge
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (!isOffline && live.status != null) {
+                        Text(
+                            text = "Up ${formatDuration(live.status.uptimeSeconds)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondaryDark
+                        )
+                    } else {
+                        Text(
+                            text = profile.macAddress,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = TextSecondaryDark
+                        )
+                    }
+                    if (live.status?.dryRun == true) {
+                        Text(
+                            text = "DRY-RUN",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AmberAccent,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                Surface(
+                    color = SurfaceVariantDark,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, BorderSubtleDark)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Shield,
+                            contentDescription = null,
+                            tint = EmeraldAccent,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text(
+                            text = "TLS · ECDSA",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondaryDark
+                        )
+                    }
+                }
+            }
+
+            // Active Scheduled Timer Banner
+            val pending = live.status?.pendingAction
+            if (pending != null) {
+                Surface(
+                    color = AmberAccent.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, AmberAccent.copy(alpha = 0.48f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Schedule,
+                                contentDescription = null,
+                                tint = AmberAccent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "${pending.action.label} in ${formatDuration(pending.remainingSeconds)}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = AmberAccent,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        TextButton(
+                            onClick = onCancelTimer,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Icon(Icons.Rounded.Cancel, null, tint = RedAccent, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Cancel", color = RedAccent, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TelemetryRow(telemetry: SystemTelemetry) {
+    val cpuFraction by animateFloatAsState(
+        targetValue = (telemetry.cpuPercent / 100f).coerceIn(0f, 1f),
+        animationSpec = tween(450),
+        label = "cpuBar"
+    )
+    val ramRatioRaw = if (telemetry.ramTotalMb > 0) {
+        telemetry.ramUsedMb.toFloat() / telemetry.ramTotalMb.toFloat()
+    } else {
+        0f
+    }
+    val ramFraction by animateFloatAsState(
+        targetValue = ramRatioRaw.coerceIn(0f, 1f),
+        animationSpec = tween(450),
+        label = "ramBar"
+    )
+
+    val cpuColor = when {
+        telemetry.cpuPercent >= 85f -> RedAccent
+        telemetry.cpuPercent >= 65f -> AmberAccent
+        else -> EmeraldAccent
+    }
+    val ramUsedGb = telemetry.ramUsedMb / 1024.0
+    val ramTotalGb = telemetry.ramTotalMb / 1024.0
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        // CPU Bar
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("CPU", style = MaterialTheme.typography.labelSmall, color = TextSecondaryDark)
+                Text(
+                    text = String.format(Locale.US, "%.0f%%", telemetry.cpuPercent),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = cpuColor
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(SurfaceVariantDark)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth(fraction = cpuFraction.coerceAtLeast(0.02f))
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(cpuColor)
+                )
+            }
+        }
+
+        // RAM Bar
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("RAM", style = MaterialTheme.typography.labelSmall, color = TextSecondaryDark)
+                Text(
+                    text = String.format(Locale.US, "%.1f / %.0fG", ramUsedGb, ramTotalGb),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = CyanAccent
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(SurfaceVariantDark)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth(fraction = ramFraction.coerceAtLeast(0.02f))
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(CyanAccent)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TacticalActionTile(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    accent: Color,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val tileAlpha = if (enabled) 1f else 0.36f
+    val shape = RoundedCornerShape(16.dp)
+    val glowBrush = Brush.radialGradient(
+        colors = listOf(
+            accent.copy(alpha = 0.18f),
+            SurfaceDark
+        ),
+        center = Offset(36f, 36f),
+        radius = 260f
+    )
+
+    Box(
+        modifier = modifier
+            .alpha(tileAlpha)
+            .clip(shape)
+            .background(glowBrush)
+            .border(
+                width = 1.dp,
+                color = if (enabled) accent.copy(alpha = 0.28f) else BorderSubtleDark,
+                shape = shape
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 13.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(11.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(accent.copy(alpha = 0.16f))
+                    .border(1.dp, accent.copy(alpha = 0.30f), RoundedCornerShape(11.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = title,
+                    tint = accent,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondaryDark,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuickTimerStrip(
+    enabled: Boolean,
+    onQuickSchedule: (Long) -> Unit,
+    onCustomClick: () -> Unit
+) {
+    val presets = listOf(15L to "15m", 30L to "30m", 60L to "1h", 120L to "2h")
+
+    Card(
+        modifier = Modifier.alpha(if (enabled) 1f else 0.38f),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+        border = BorderStroke(1.dp, BorderSubtleDark)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "QUICK SHUTDOWN TIMER",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextSecondaryDark
+                )
+                Text(
+                    text = "Custom ▾",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = EmeraldAccent,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(enabled = enabled, onClick = onCustomClick)
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                presets.forEach { (mins, label) ->
+                    Surface(
+                        onClick = { if (enabled) onQuickSchedule(mins) },
+                        enabled = enabled,
+                        color = SurfaceVariantDark,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, BorderSubtleDark),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(vertical = 9.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CriticalPowerDock(
+    enabled: Boolean,
+    isForceMode: Boolean,
+    onModeChange: (Boolean) -> Unit,
+    onSlideConfirmed: () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF0E131D)),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (isForceMode && enabled) OrangeAccent.copy(alpha = 0.45f) else BorderSubtleDark
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(11.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "CRITICAL POWER",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextSecondaryDark
+                )
+
+                // Graceful | Force segmented toggle pill
+                Surface(
+                    color = SurfaceDark,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, BorderSubtleDark)
+                ) {
+                    Row(modifier = Modifier.padding(3.dp)) {
+                        ModePill(
+                            label = "Graceful",
+                            selected = !isForceMode,
+                            activeBg = RedAccent.copy(alpha = 0.24f),
+                            activeText = Color(0xFFFECACA),
+                            onClick = { onModeChange(false) }
+                        )
+                        ModePill(
+                            label = "Force",
+                            selected = isForceMode,
+                            activeBg = RedAccent,
+                            activeText = Color.White,
+                            onClick = { onModeChange(true) }
+                        )
+                    }
+                }
+            }
+
+            SlideToShutdownTrack(
+                isForceMode = isForceMode,
+                enabled = enabled,
+                onConfirmed = onSlideConfirmed
+            )
+        }
+    }
+}
+
+@Composable
+private fun ModePill(
+    label: String,
+    selected: Boolean,
+    activeBg: Color,
+    activeText: Color,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(7.dp))
+            .background(if (selected) activeBg else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = if (selected) activeText else TextSecondaryDark
         )
     }
 }
@@ -468,7 +1092,7 @@ private fun EmptyStateScreen(
         )
         Spacer(modifier = Modifier.height(8.dp))
         Text(
-            text = "Wake, sleep, lock, restart, or shut down your Windows PC over LAN or WAN with pinned TLS and hardware-backed cryptographic signing.",
+            text = "Wake, monitor CPU/RAM, sleep, lock, restart, or shut down your Windows PC with pinned TLS and hardware-backed cryptographic signing.",
             style = MaterialTheme.typography.bodyMedium,
             color = TextSecondaryDark
         )
@@ -490,225 +1114,7 @@ private fun EmptyStateScreen(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(14.dp)
         ) {
-            Text("Windows & Router WAN Setup Guide")
-        }
-    }
-}
-
-@Composable
-private fun PcStatusCard(
-    profile: PcProfile,
-    live: PcLiveState,
-    onCancelTimer: () -> Unit
-) {
-    val badgeColor = when (live.route) {
-        ConnectionRoute.LAN -> EmeraldAccent
-        ConnectionRoute.WAN -> CyanAccent
-        ConnectionRoute.OFFLINE -> Color(0xFF64748B)
-    }
-
-    Card(
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = profile.name,
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "${live.discoveredLanIp ?: profile.lanHost} · ${profile.macAddress}",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = TextSecondaryDark
-                    )
-                }
-                if (live.isChecking) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(20.dp),
-                        strokeWidth = 2.dp,
-                        color = badgeColor
-                    )
-                } else {
-                    Surface(
-                        color = badgeColor.copy(alpha = 0.16f),
-                        shape = RoundedCornerShape(50),
-                        border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.5f))
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(badgeColor)
-                            )
-                            Text(
-                                text = live.route.label,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = badgeColor,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                    }
-                }
-            }
-
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Shield,
-                        contentDescription = null,
-                        tint = EmeraldAccent,
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Text(
-                        text = "TLS Pinned · ECDSA",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TextSecondaryDark
-                    )
-                }
-
-                live.status?.let { st ->
-                    Text(
-                        text = "Uptime: ${formatDuration(st.uptimeSeconds)}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TextSecondaryDark
-                    )
-                    if (st.dryRun) {
-                        Text(
-                            text = "DRY-RUN",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = AmberAccent,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-            }
-
-            val pending = live.status?.pendingAction
-            if (pending != null) {
-                Surface(
-                    color = AmberAccent.copy(alpha = 0.14f),
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, AmberAccent.copy(alpha = 0.5f)),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "${pending.action.label} scheduled",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = AmberAccent,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = "In ${formatDuration(pending.remainingSeconds)}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                        TextButton(
-                            onClick = onCancelTimer,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                        ) {
-                            Icon(Icons.Rounded.Cancel, null, tint = RedAccent, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Cancel", color = RedAccent, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun PowerActionCard(
-    title: String,
-    subtitle: String,
-    icon: ImageVector,
-    accent: Color,
-    enabled: Boolean,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit
-) {
-    val alpha = if (enabled) 1f else 0.42f
-    Card(
-        modifier = modifier
-            .clip(RoundedCornerShape(16.dp))
-            .clickable(enabled = enabled, onClick = onClick),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surface.copy(alpha = alpha)
-        ),
-        border = BorderStroke(1.dp, if (enabled) accent.copy(alpha = 0.32f) else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(38.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(accent.copy(alpha = 0.15f * alpha)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = title,
-                    tint = accent.copy(alpha = alpha),
-                    modifier = Modifier.size(22.dp)
-                )
-            }
-            Column {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = alpha)
-                )
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = TextSecondaryDark.copy(alpha = alpha),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+            Text("Windows & Router Setup Guide")
         }
     }
 }
@@ -791,6 +1197,12 @@ private fun ScheduleTimerDialog(
             }
         }
     )
+}
+
+private fun routeAccentColor(route: ConnectionRoute): Color = when (route) {
+    ConnectionRoute.LAN -> EmeraldAccent
+    ConnectionRoute.WAN -> CyanAccent
+    ConnectionRoute.OFFLINE -> Color(0xFF64748B)
 }
 
 private fun formatDuration(totalSeconds: Long): String {

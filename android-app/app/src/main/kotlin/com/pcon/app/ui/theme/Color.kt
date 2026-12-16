@@ -2,9 +2,10 @@ package com.pcon.app.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-val BgDark = Color(0xFF0B0F17)
-val SurfaceDark = Color(0xFF131A26)
-val SurfaceVariantDark = Color(0xFF1C2536)
+val BgDark = Color(0xFF080B11)
+val SurfaceDark = Color(0xFF111722)
+val SurfaceVariantDark = Color(0xFF172030)
+val BorderSubtleDark = Color(0xFF1E293B)
 val TextPrimaryDark = Color(0xFFF1F5F9)
 val TextSecondaryDark = Color(0xFF94A3B8)
 

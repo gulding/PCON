@@ -131,13 +131,21 @@ data class PendingAction(
 )
 
 @Serializable
+data class SystemTelemetry(
+    @SerialName("cpu_percent") val cpuPercent: Float = 0f,
+    @SerialName("ram_used_mb") val ramUsedMb: Long = 0L,
+    @SerialName("ram_total_mb") val ramTotalMb: Long = 0L
+)
+
+@Serializable
 data class StatusResponse(
     @SerialName("pc_name") val pcName: String,
     @SerialName("uptime_seconds") val uptimeSeconds: Long,
     val version: String,
     @SerialName("dry_run") val dryRun: Boolean = false,
     val capabilities: PowerCapabilities = PowerCapabilities(),
-    @SerialName("pending_action") val pendingAction: PendingAction? = null
+    @SerialName("pending_action") val pendingAction: PendingAction? = null,
+    val telemetry: SystemTelemetry? = null
 )
 
 @Serializable

@@ -63,6 +63,13 @@ pub struct PingResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemTelemetry {
+    pub cpu_percent: f32,
+    pub ram_used_mb: u64,
+    pub ram_total_mb: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusResponse {
     pub pc_name: String,
     pub uptime_seconds: u64,
@@ -70,6 +77,8 @@ pub struct StatusResponse {
     pub dry_run: bool,
     pub capabilities: PowerCapabilities,
     pub pending_action: Option<PendingAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<SystemTelemetry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

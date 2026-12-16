@@ -5,6 +5,7 @@ mod power;
 mod security;
 mod server;
 mod service;
+mod telemetry;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -114,7 +115,10 @@ enum DeviceCommands {
 fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .try_init();
 }
 
 fn render_qr_to_terminal(payload: &PairingQrPayload) -> Result<()> {
@@ -166,6 +170,7 @@ pub async fn run_agent_server(
         replay_guard: pcon_protocol::ReplayGuard::new(),
         rate_limiter: AuthRateLimiter::new(),
         scheduler: PowerScheduler::new(dry_run),
+        telemetry: telemetry::TelemetryMonitor::start(),
     });
 
     let _mdns_guard = if !no_mdns {

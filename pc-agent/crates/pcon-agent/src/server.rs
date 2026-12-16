@@ -2,6 +2,7 @@ use crate::config::AgentConfig;
 use crate::netinfo::detect_network_info;
 use crate::power::{PowerScheduler, detect_capabilities, system_uptime_seconds};
 use crate::security::{AuthRateLimiter, PairedDeviceStore, PairingManager};
+use crate::telemetry::TelemetryMonitor;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, OriginalUri, Path, State};
 use axum::http::{HeaderMap, Method, StatusCode};
@@ -29,6 +30,7 @@ pub struct AppState {
     pub replay_guard: ReplayGuard,
     pub rate_limiter: AuthRateLimiter,
     pub scheduler: PowerScheduler,
+    pub telemetry: TelemetryMonitor,
 }
 
 impl AppState {
@@ -287,6 +289,7 @@ async fn handle_status(
         dry_run: state.scheduler.dry_run(),
         capabilities: detect_capabilities(state.scheduler.dry_run()),
         pending_action,
+        telemetry: state.telemetry.snapshot(),
     }))
 }
 
@@ -513,6 +516,7 @@ mod tests {
             replay_guard: ReplayGuard::new(),
             rate_limiter: AuthRateLimiter::new(),
             scheduler: PowerScheduler::new(true), // dry-run safe!
+            telemetry: TelemetryMonitor::start(),
         });
 
         // Reserve an ephemeral port for testing
@@ -690,6 +694,12 @@ mod tests {
             .unwrap();
         assert!(status.pending_action.is_some());
         assert_eq!(status.pending_action.unwrap().action, PowerAction::Sleep);
+        #[cfg(windows)]
+        {
+            let t = status.telemetry.expect("telemetry should be present on Windows");
+            assert!(t.ram_total_mb > 0);
+            assert!(t.cpu_percent >= 0.0 && t.cpu_percent <= 100.0);
+        }
 
         // 9. Cancel scheduled action
         let cancel_body = serde_json::to_vec(&PowerRequest {

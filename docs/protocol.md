@@ -115,6 +115,11 @@ Response:
     "action": "shutdown",
     "execute_at_unix": 1765893000,
     "remaining_seconds": 842
+  },
+  "telemetry": {
+    "cpu_percent": 14.2,
+    "ram_used_mb": 11640,
+    "ram_total_mb": 32768
   }
 }
 ```

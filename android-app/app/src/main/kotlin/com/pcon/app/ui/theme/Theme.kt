@@ -21,7 +21,7 @@ private val PconDarkScheme = darkColorScheme(
     onSurfaceVariant = TextSecondaryDark,
     error = RedAccent,
     onError = Color.White,
-    outline = Color(0xFF2D3A4F)
+    outline = BorderSubtleDark
 )
 
 @Composable
