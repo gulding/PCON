@@ -92,11 +92,18 @@ impl PowerScheduler {
             }
 
             // Execute shortly after returning HTTP 200 so the phone receives confirmation cleanly.
+            // Uses spawn_blocking because Win32 calls like SetSuspendState block until system wake.
             let msg_clone = message.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-                if let Err(err) = execute_power_action_now(action, msg_clone.as_deref(), false) {
-                    error!(?action, %err, "power action execution failed");
+                let res = tokio::task::spawn_blocking(move || {
+                    execute_power_action_now(action, msg_clone.as_deref(), false)
+                })
+                .await;
+                match res {
+                    Ok(Err(err)) => error!(?action, %err, "power action execution failed"),
+                    Err(join_err) => error!(?action, %join_err, "power action task panicked"),
+                    Ok(Ok(_)) => {}
                 }
             });
 
@@ -132,8 +139,14 @@ impl PowerScheduler {
                         }
                     }
                     info!(?action, %requested_by, "scheduled power timer fired");
-                    if let Err(err) = execute_power_action_now(action, message.as_deref(), dry_run) {
-                        error!(?action, %err, "scheduled power action failed");
+                    let res = tokio::task::spawn_blocking(move || {
+                        execute_power_action_now(action, message.as_deref(), dry_run)
+                    })
+                    .await;
+                    match res {
+                        Ok(Err(err)) => error!(?action, %err, "scheduled power action failed"),
+                        Err(join_err) => error!(?action, %join_err, "scheduled power task panicked"),
+                        Ok(Ok(_)) => {}
                     }
                 }
                 _ = cancel_rx => {

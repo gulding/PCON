@@ -10,7 +10,8 @@ pub mod win_service {
     use tracing::{error, info};
     use windows_service::define_windows_service;
     use windows_service::service::{
-        ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
+        ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
+        ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod,
         ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
     };
     use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
@@ -147,6 +148,29 @@ pub mod win_service {
             .context("failed to create Windows Service (if already installed, run `pcon-agent uninstall` first)")?;
 
         let _ = service.set_description(SERVICE_DESCRIPTION);
+
+        // Configure automatic restart on unexpected failure (5s -> 15s -> 30s)
+        let failure_actions = ServiceFailureActions {
+            reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86_400)),
+            reboot_msg: None,
+            command: None,
+            actions: Some(vec![
+                ServiceAction {
+                    action_type: ServiceActionType::Restart,
+                    delay: Duration::from_secs(5),
+                },
+                ServiceAction {
+                    action_type: ServiceActionType::Restart,
+                    delay: Duration::from_secs(15),
+                },
+                ServiceAction {
+                    action_type: ServiceActionType::Restart,
+                    delay: Duration::from_secs(30),
+                },
+            ]),
+        };
+        let _ = service.update_failure_actions(failure_actions);
+        let _ = service.set_failure_actions_on_non_crash_failures(true);
 
         // Configure Private-network Windows Firewall rule (never exposed on Public Wi-Fi)
         let _ = Command::new("netsh")

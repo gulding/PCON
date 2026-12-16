@@ -7,6 +7,7 @@ import android.net.NetworkCapabilities
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.pcon.app.data.PcRepository
+import com.pcon.app.model.ConnectionRoute
 import com.pcon.app.model.PcLiveState
 import com.pcon.app.model.PcProfile
 import com.pcon.app.model.PowerAction
@@ -45,10 +46,9 @@ class PconViewModel(application: Application) : AndroidViewModel(application) {
     val messages: SharedFlow<String> = _messages.asSharedFlow()
 
     private var pollJob: Job? = null
+    private var isForegrounded = false
 
     init {
-        mdns.start()
-
         // Keep mDNS discovered LAN IPs reflected into live state
         viewModelScope.launch {
             mdns.discoveredByMac.collect { macToIp ->
@@ -75,8 +75,20 @@ class PconViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+    }
 
+    fun onAppForegrounded() {
+        if (isForegrounded) return
+        isForegrounded = true
+        mdns.start()
         startStatusPolling()
+    }
+
+    fun onAppBackgrounded() {
+        isForegrounded = false
+        pollJob?.cancel()
+        pollJob = null
+        mdns.stop()
     }
 
     private fun startStatusPolling() {
@@ -114,9 +126,9 @@ class PconViewModel(application: Application) : AndroidViewModel(application) {
         val discoveredIp = mdns.discoveredByMac.value[profile.macAddress.uppercase()]
         val (route, status) = apiClient.fetchStatus(profile, discoveredLanIp = discoveredIp)
 
-        // Update cached LAN IP automatically if mDNS discovered a fresh one and LAN succeeded
-        if (discoveredIp != null && discoveredIp != profile.lanHost && status != null) {
-            repository.upsert(profile.copy(lanHost = discoveredIp))
+        // Update cached LAN IP only when LAN actually succeeded, merging cleanly against latest stored profile
+        if (route == ConnectionRoute.LAN && discoveredIp != null && discoveredIp != profile.lanHost && status != null) {
+            repository.updateLanHostIfPresent(profile.id, discoveredIp)
         }
 
         _liveStates.update { map ->
@@ -198,9 +210,24 @@ class PconViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteProfile(profileId: String) {
-        repository.delete(profileId)
-        _liveStates.update { it - profileId }
-        _messages.tryEmit("Removed PC profile")
+        val target = profiles.value.firstOrNull { it.id == profileId }
+        if (target == null) {
+            repository.delete(profileId)
+            _liveStates.update { it - profileId }
+            return
+        }
+        viewModelScope.launch {
+            val discoveredIp = mdns.discoveredByMac.value[target.macAddress.uppercase()]
+            val revokedRemotely = apiClient.revokeDevice(target, discoveredLanIp = discoveredIp)
+            repository.delete(profileId)
+            _liveStates.update { it - profileId }
+            val msg = if (revokedRemotely) {
+                "Unpaired ${target.name} from PC & removed"
+            } else {
+                "Removed ${target.name} locally (PC unreachable)"
+            }
+            _messages.tryEmit(msg)
+        }
     }
 
     fun currentProfile(): PcProfile? {
@@ -220,6 +247,6 @@ class PconViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         super.onCleared()
         pollJob?.cancel()
-        mdns.stop()
+        mdns.close()
     }
 }

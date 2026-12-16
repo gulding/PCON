@@ -121,6 +121,35 @@ fn init_tracing() {
         .try_init();
 }
 
+/// Writes Windows Service logs to `<data_dir>\pcon-agent.log` (rotating when > 2 MB) since Session 0 has no console.
+fn init_service_file_logging(data_dir: &std::path::Path) {
+    let _ = std::fs::create_dir_all(data_dir);
+    let log_path = data_dir.join("pcon-agent.log");
+    if let Ok(meta) = std::fs::metadata(&log_path)
+        && meta.len() > 2 * 1024 * 1024
+    {
+        let backup = data_dir.join("pcon-agent.log.old");
+        let _ = std::fs::remove_file(&backup);
+        let _ = std::fs::rename(&log_path, &backup);
+    }
+
+    if let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file))
+            .try_init();
+    } else {
+        init_tracing();
+    }
+}
+
 fn render_qr_to_terminal(payload: &PairingQrPayload) -> Result<()> {
     let json = serde_json::to_string(payload)?;
     let code = QrCode::new(json.as_bytes()).context("failed to encode pairing QR")?;
@@ -376,9 +405,19 @@ fn cli_info(data_dir_override: Option<PathBuf>) -> Result<()> {
 fn main() -> Result<()> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
-    init_tracing();
 
     let cli = Cli::parse();
+
+    match &cli.command {
+        Commands::Service { .. } => {
+            let data_dir = cli
+                .data_dir
+                .clone()
+                .unwrap_or_else(config::service_data_dir);
+            init_service_file_logging(&data_dir);
+        }
+        _ => init_tracing(),
+    }
 
     match cli.command {
         Commands::Service {

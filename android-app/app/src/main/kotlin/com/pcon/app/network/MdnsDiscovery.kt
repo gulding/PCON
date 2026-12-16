@@ -104,6 +104,11 @@ class MdnsDiscovery(context: Context) {
         runCatching { nsdManager?.stopServiceDiscovery(listener) }
     }
 
+    fun close() {
+        stop()
+        executor.shutdownNow()
+    }
+
     companion object {
         private const val SERVICE_TYPE = "_pcon._tcp."
     }

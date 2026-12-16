@@ -70,7 +70,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -78,6 +80,10 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -131,6 +137,22 @@ fun PconApp(
     var showTimerDialog by remember { mutableStateOf(false) }
     var isForceMode by remember { mutableStateOf(false) }
     var pendingConfirmAction by remember { mutableStateOf<Pair<PowerAction, Long>?>(null) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> vm.onAppForegrounded()
+                Lifecycle.Event.ON_STOP -> vm.onAppBackgrounded()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            vm.onAppBackgrounded()
+        }
+    }
 
     LaunchedEffect(Unit) {
         vm.messages.collect { msg ->
@@ -317,14 +339,20 @@ fun PconApp(
             val isOnline = liveState.route != ConnectionRoute.OFFLINE
             val caps = liveState.status?.capabilities
 
-            Column(
+            PullToRefreshBox(
+                isRefreshing = liveState.isChecking,
+                onRefresh = { vm.refreshSelected() },
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(padding)
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
                 // 1. Tactical Hero Card (Status + Live CPU/RAM Telemetry + Offline Wake CTA + Timer Banner)
                 TacticalHeroCard(
                     profile = selectedPc,
@@ -417,11 +445,13 @@ fun PconApp(
                     onModeChange = { isForceMode = it },
                     onSlideConfirmed = {
                         val action = if (isForceMode) PowerAction.FORCE_SHUTDOWN else PowerAction.SHUTDOWN
+                        isForceMode = false // Safety auto-reset back to Graceful after trigger
                         dispatchWithOptionalBiometrics(selectedPc, action, 0L)
                     }
                 )
 
                 Spacer(modifier = Modifier.height(6.dp))
+                }
             }
         }
     }
@@ -670,9 +700,19 @@ private fun TacticalHeroCard(
                 }
             }
 
-            // Active Scheduled Timer Banner
+            // Active Scheduled Timer Banner with smooth 1-second local tick
             val pending = live.status?.pendingAction
             if (pending != null) {
+                var displayRemaining by remember(pending.action, pending.executeAtUnix, pending.remainingSeconds) {
+                    mutableLongStateOf(pending.remainingSeconds)
+                }
+                LaunchedEffect(pending.action, pending.executeAtUnix, pending.remainingSeconds) {
+                    displayRemaining = pending.remainingSeconds
+                    while (displayRemaining > 0L) {
+                        delay(1000L)
+                        displayRemaining = (displayRemaining - 1L).coerceAtLeast(0L)
+                    }
+                }
                 Surface(
                     color = AmberAccent.copy(alpha = 0.14f),
                     shape = RoundedCornerShape(12.dp),
@@ -698,7 +738,7 @@ private fun TacticalHeroCard(
                                 modifier = Modifier.size(18.dp)
                             )
                             Text(
-                                text = "${pending.action.label} in ${formatDuration(pending.remainingSeconds)}",
+                                text = "${pending.action.label} in ${formatDuration(displayRemaining)}",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = AmberAccent,
                                 fontWeight = FontWeight.Bold

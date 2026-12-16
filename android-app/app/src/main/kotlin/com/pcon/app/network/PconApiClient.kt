@@ -20,10 +20,14 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
+import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 class PconApiClient {
 
@@ -33,6 +37,26 @@ class PconApiClient {
     }
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val pinnedClientCache = ConcurrentHashMap<String, OkHttpClient>()
+
+    /**
+     * Reuses one base pinned OkHttpClient (shared ConnectionPool, Dispatcher, and SSLContext) per TLS fingerprint.
+     */
+    private fun clientFor(
+        certPin: String,
+        connectTimeoutMs: Long,
+        readTimeoutMs: Long = 5000L
+    ): OkHttpClient {
+        val key = certPin.trim().lowercase(Locale.US)
+        val base = pinnedClientCache.computeIfAbsent(key) { fp ->
+            PconCrypto.createPinnedOkHttpClient(fp)
+        }
+        return base.newBuilder()
+            .connectTimeout(connectTimeoutMs, TimeUnit.MILLISECONDS)
+            .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
+            .writeTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
+            .build()
+    }
 
     fun parseQrPayload(rawText: String): PairingQrPayload {
         return json.decodeFromString(PairingQrPayload.serializer(), rawText.trim())
@@ -60,7 +84,7 @@ class PconApiClient {
         }
 
         var lastError: Throwable? = null
-        val client = PconCrypto.createPinnedOkHttpClient(qr.fp, connectTimeoutMs = 3500L, readTimeoutMs = 6000L)
+        val client = clientFor(qr.fp, connectTimeoutMs = 3500L, readTimeoutMs = 6000L)
 
         for (host in candidates) {
             try {
@@ -156,6 +180,42 @@ class PconApiClient {
             }
         }
         Result.failure(lastError ?: IOException("PC is unreachable over LAN and WAN"))
+    }
+
+    /**
+     * Best-effort remote revocation so unpaired phones do not remain orphaned in `paired_devices.json` on the PC.
+     */
+    suspend fun revokeDevice(
+        profile: PcProfile,
+        discoveredLanIp: String? = null
+    ): Boolean = withContext(Dispatchers.IO) {
+        val path = "/api/v1/devices/${profile.deviceId}"
+        val routes = buildCandidateRoutes(profile, discoveredLanIp)
+        for ((_, host, timeoutMs) in routes) {
+            try {
+                val ts = System.currentTimeMillis() / 1000L
+                val nonce = UUID.randomUUID().toString()
+                val sig = PconCrypto.signRequest(profile.keyAlias, "DELETE", path, ts, nonce, ByteArray(0))
+                val client = clientFor(profile.certFingerprintSha256, connectTimeoutMs = timeoutMs, readTimeoutMs = 3000L)
+                val request = Request.Builder()
+                    .url("https://$host:${profile.port}$path")
+                    .delete()
+                    .header("X-Pcon-Device-Id", profile.deviceId)
+                    .header("X-Pcon-Timestamp", ts.toString())
+                    .header("X-Pcon-Nonce", nonce)
+                    .header("X-Pcon-Signature", sig)
+                    .build()
+
+                client.newCall(request).execute().use { resp ->
+                    if (resp.isSuccessful || resp.code == 404) {
+                        return@withContext true
+                    }
+                }
+            } catch (_: Throwable) {
+                // Try next route
+            }
+        }
+        false
     }
 
     suspend fun wakePc(
@@ -297,7 +357,7 @@ class PconApiClient {
         val nonce = UUID.randomUUID().toString()
         val sig = PconCrypto.signRequest(profile.keyAlias, "GET", path, ts, nonce, ByteArray(0))
 
-        val client = PconCrypto.createPinnedOkHttpClient(profile.certFingerprintSha256, connectTimeoutMs)
+        val client = clientFor(profile.certFingerprintSha256, connectTimeoutMs)
         val request = Request.Builder()
             .url("https://$host:$port$path")
             .get()
@@ -332,7 +392,7 @@ class PconApiClient {
         val nonce = UUID.randomUUID().toString()
         val sig = PconCrypto.signRequest(keyAlias, "POST", path, ts, nonce, bodyBytes)
 
-        val client = PconCrypto.createPinnedOkHttpClient(certPin, connectTimeoutMs)
+        val client = clientFor(certPin, connectTimeoutMs)
         val request = Request.Builder()
             .url("https://$host:$port$path")
             .post(bodyBytes.toRequestBody(jsonMediaType))

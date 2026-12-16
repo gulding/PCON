@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -21,6 +22,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -57,6 +59,7 @@ fun PcSettingsSheet(
     var wanWolPortText by remember(profile) { mutableStateOf(profile.wanWolPort.toString()) }
     var wanRelayFp by remember(profile) { mutableStateOf(profile.wanRelayCertFingerprint) }
     var requireBiometrics by remember(profile) { mutableStateOf(profile.requireBiometrics) }
+    var showUnpairConfirm by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -245,12 +248,38 @@ fun PcSettingsSheet(
             }
 
             OutlinedButton(
-                onClick = { onDelete(profile.id) },
+                onClick = { showUnpairConfirm = true },
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = RedAccent),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text("Remove / Unpair This PC")
             }
         }
+    }
+
+    if (showUnpairConfirm) {
+        AlertDialog(
+            onDismissRequest = { showUnpairConfirm = false },
+            title = { Text("Unpair ${profile.name}?") },
+            text = {
+                Text("This will revoke this phone's key on the PC (if reachable) and delete the local profile. You will need to scan a new QR code to reconnect.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showUnpairConfirm = false
+                        onDelete(profile.id)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = RedAccent)
+                ) {
+                    Text("Unpair & Remove")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUnpairConfirm = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }

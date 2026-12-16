@@ -1067,7 +1067,7 @@ dependencies = [
 
 [[package]]
 name = "pcon-agent"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1095,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "pcon-protocol"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -1110,7 +1110,7 @@ dependencies = [
 
 [[package]]
 name = "pcon-wol-relay"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "axum",

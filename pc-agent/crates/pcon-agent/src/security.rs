@@ -187,7 +187,7 @@ impl PairingManager {
         let Some(sess) = guard.as_mut() else {
             return false;
         };
-        if sess.completed_device.is_some() || now > sess.expires_at_unix {
+        if sess.completed_device.is_some() || sess.token.is_empty() || now > sess.expires_at_unix {
             return false;
         }
         if constant_time_eq(sess.token.as_bytes(), candidate_token.trim().as_bytes()) {
@@ -282,5 +282,28 @@ impl AuthRateLimiter {
     pub fn record_success(&self, ip: IpAddr) {
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         map.remove(&ip);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairing_token_is_single_use_and_rejects_empty_token_after_consume() {
+        let mgr = PairingManager::new();
+        let (tok, _) = mgr.start_session();
+        assert!(!tok.is_empty());
+
+        // Wrong or empty token fails
+        assert!(!mgr.verify_and_consume(""));
+        assert!(!mgr.verify_and_consume("wrong"));
+
+        // Valid token succeeds once
+        assert!(mgr.verify_and_consume(&tok));
+
+        // Even before mark_completed(), empty token and original token MUST both fail
+        assert!(!mgr.verify_and_consume(""));
+        assert!(!mgr.verify_and_consume(&tok));
     }
 }

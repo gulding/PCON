@@ -40,7 +40,27 @@ class PcRepository(context: Context) {
 
     @Synchronized
     fun upsert(profile: PcProfile) {
-        val updated = _profiles.value.filterNot { it.id == profile.id } + profile
+        val current = _profiles.value
+        val existingIdx = current.indexOfFirst { it.id == profile.id }
+        val updated = if (existingIdx >= 0) {
+            current.toMutableList().apply { set(existingIdx, profile) }
+        } else {
+            current + profile
+        }
+        saveToDisk(updated)
+        _profiles.value = updated
+    }
+
+    @Synchronized
+    fun updateLanHostIfPresent(profileId: String, newLanHost: String) {
+        val current = _profiles.value
+        val existingIdx = current.indexOfFirst { it.id == profileId }
+        if (existingIdx < 0) return
+        val existing = current[existingIdx]
+        if (existing.lanHost == newLanHost) return
+        val updated = current.toMutableList().apply {
+            set(existingIdx, existing.copy(lanHost = newLanHost))
+        }
         saveToDisk(updated)
         _profiles.value = updated
     }
