@@ -13,6 +13,7 @@ import com.pcon.app.model.PcProfile
 import com.pcon.app.model.PowerAction
 import com.pcon.app.network.MdnsDiscovery
 import com.pcon.app.network.PconApiClient
+import com.pcon.app.widget.PconTacticalWidget
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -140,6 +141,12 @@ class PconViewModel(application: Application) : AndroidViewModel(application) {
                 isChecking = false
             ))
         }
+
+        // Keep any placed Home Screen Widget synced with fresh status/telemetry
+        val defaultPc = repository.firstProfile()
+        if (defaultPc?.id == profile.id) {
+            PconTacticalWidget.renderAll(getApplication(), defaultPc, route, status)
+        }
     }
 
     fun pairFromQrText(rawJson: String, onPaired: () -> Unit) {
@@ -214,6 +221,14 @@ class PconViewModel(application: Application) : AndroidViewModel(application) {
         if (target == null) {
             repository.delete(profileId)
             _liveStates.update { it - profileId }
+            val remaining = repository.firstProfile()
+            val remState = remaining?.let { _liveStates.value[it.id] }
+            PconTacticalWidget.renderAll(
+                getApplication(),
+                remaining,
+                remState?.route ?: ConnectionRoute.OFFLINE,
+                remState?.status
+            )
             return
         }
         viewModelScope.launch {
@@ -221,6 +236,14 @@ class PconViewModel(application: Application) : AndroidViewModel(application) {
             val revokedRemotely = apiClient.revokeDevice(target, discoveredLanIp = discoveredIp)
             repository.delete(profileId)
             _liveStates.update { it - profileId }
+            val remaining = repository.firstProfile()
+            val remState = remaining?.let { _liveStates.value[it.id] }
+            PconTacticalWidget.renderAll(
+                getApplication(),
+                remaining,
+                remState?.route ?: ConnectionRoute.OFFLINE,
+                remState?.status
+            )
             val msg = if (revokedRemotely) {
                 "Unpaired ${target.name} from PC & removed"
             } else {

@@ -1,0 +1,435 @@
+package com.pcon.app.widget
+
+import android.app.PendingIntent
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProvider
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.view.View
+import android.widget.RemoteViews
+import android.widget.Toast
+import com.pcon.app.MainActivity
+import com.pcon.app.R
+import com.pcon.app.data.PcRepository
+import com.pcon.app.model.ConnectionRoute
+import com.pcon.app.model.PcProfile
+import com.pcon.app.model.PowerAction
+import com.pcon.app.model.StatusResponse
+import com.pcon.app.network.PconApiClient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.Locale
+import java.util.UUID
+
+/**
+ * 4x2 Tactical PCON Home Screen Widget:
+ * - Live PC status pill, CPU & RAM progress bars (or Offline Wake CTA / Active Timer Cancel bar)
+ * - 1-tap Wake, Lock, Sleep, and 30m Shutdown Timer buttons
+ * - Verified by an app-private token on explicit PendingIntents so external apps cannot spoof actions
+ */
+class PconTacticalWidget : AppWidgetProvider() {
+
+    override fun onUpdate(
+        context: Context,
+        appWidgetManager: AppWidgetManager,
+        appWidgetIds: IntArray
+    ) {
+        val pendingResult = goAsync()
+        widgetScope.launch {
+            try {
+                refreshAndRender(context.applicationContext, showToast = false)
+            } finally {
+                pendingResult.finish()
+            }
+        }
+    }
+
+    override fun onReceive(context: Context, intent: Intent) {
+        val action = intent.action
+        if (action in CUSTOM_ACTIONS) {
+            // Reject spoofed broadcasts from external apps using app-private token
+            val expectedToken = getOrCreateWidgetToken(context.applicationContext)
+            val suppliedToken = intent.getStringExtra(EXTRA_TOKEN)
+            if (suppliedToken != expectedToken) return
+
+            val pendingResult = goAsync()
+            val appCtx = context.applicationContext
+            widgetScope.launch {
+                try {
+                    handleAction(appCtx, action!!)
+                } finally {
+                    pendingResult.finish()
+                }
+            }
+            return
+        }
+        super.onReceive(context, intent)
+    }
+
+    private suspend fun handleAction(context: Context, action: String) {
+        val pc = PcRepository(context).firstProfile()
+        if (pc == null) {
+            renderAll(context, null, ConnectionRoute.OFFLINE, null)
+            showToast(context, "Open PCON to pair a PC first")
+            return
+        }
+
+        when (action) {
+            ACTION_REFRESH -> {
+                refreshAndRender(context, showToast = false)
+            }
+
+            ACTION_WAKE -> {
+                val res = sharedApiClient.wakePc(pc, onWifi = isOnWifi(context))
+                showToast(context, res.getOrElse { it.message ?: "Wake failed" })
+                delay(2500L)
+                refreshAndRender(context, showToast = false)
+            }
+
+            ACTION_LOCK -> {
+                sendPowerAndUpdate(context, pc, PowerAction.LOCK, 0L)
+            }
+
+            ACTION_SLEEP -> {
+                sendPowerAndUpdate(context, pc, PowerAction.SLEEP, 0L)
+            }
+
+            ACTION_TIMER_30 -> {
+                sendPowerAndUpdate(context, pc, PowerAction.SHUTDOWN, 30L * 60L)
+            }
+
+            ACTION_CANCEL_TIMER -> {
+                sendPowerAndUpdate(context, pc, PowerAction.CANCEL_SHUTDOWN, 0L)
+            }
+        }
+    }
+
+    private suspend fun sendPowerAndUpdate(
+        context: Context,
+        pc: PcProfile,
+        action: PowerAction,
+        delaySeconds: Long
+    ) {
+        val res = sharedApiClient.sendPowerAction(pc, action, delaySeconds = delaySeconds)
+        val msg = res.fold(
+            onSuccess = { (_, resp) -> resp.detail },
+            onFailure = { err -> err.message ?: "PC is offline" }
+        )
+        showToast(context, msg)
+        delay(450L)
+        refreshAndRender(context, showToast = false)
+    }
+
+    private suspend fun refreshAndRender(context: Context, showToast: Boolean) {
+        val pc = PcRepository(context).firstProfile()
+        if (pc == null) {
+            renderAll(context, null, ConnectionRoute.OFFLINE, null)
+            return
+        }
+        val (route, status) = sharedApiClient.fetchStatus(pc)
+        renderAll(context, pc, route, status)
+        if (showToast) {
+            showToast(context, "${pc.name}: ${route.label}")
+        }
+    }
+
+    private suspend fun showToast(context: Context, msg: String) {
+        withContext(Dispatchers.Main) {
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    companion object {
+        private const val ACTION_REFRESH = "com.pcon.app.widget.ACTION_REFRESH"
+        private const val ACTION_WAKE = "com.pcon.app.widget.ACTION_WAKE"
+        private const val ACTION_LOCK = "com.pcon.app.widget.ACTION_LOCK"
+        private const val ACTION_SLEEP = "com.pcon.app.widget.ACTION_SLEEP"
+        private const val ACTION_TIMER_30 = "com.pcon.app.widget.ACTION_TIMER_30"
+        private const val ACTION_CANCEL_TIMER = "com.pcon.app.widget.ACTION_CANCEL_TIMER"
+        private const val EXTRA_TOKEN = "pcon_widget_token"
+
+        private val CUSTOM_ACTIONS = setOf(
+            ACTION_REFRESH,
+            ACTION_WAKE,
+            ACTION_LOCK,
+            ACTION_SLEEP,
+            ACTION_TIMER_30,
+            ACTION_CANCEL_TIMER
+        )
+
+        private val widgetScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val sharedApiClient = PconApiClient()
+
+        @Volatile
+        private var cachedToken: String? = null
+
+        private fun getOrCreateWidgetToken(context: Context): String {
+            cachedToken?.let { return it }
+            synchronized(this) {
+                cachedToken?.let { return it }
+                val file = File(context.filesDir, "pcon_widget.token")
+                val tok = if (file.exists()) {
+                    file.readText().trim().ifBlank { UUID.randomUUID().toString() }
+                } else {
+                    UUID.randomUUID().toString().also { file.writeText(it) }
+                }
+                cachedToken = tok
+                return tok
+            }
+        }
+
+        /**
+         * Immediately pushes live state from PconViewModel or widget refresh to all placed 4x2 widgets.
+         */
+        fun renderAll(
+            context: Context,
+            profile: PcProfile?,
+            route: ConnectionRoute,
+            status: StatusResponse?
+        ) {
+            val manager = AppWidgetManager.getInstance(context)
+            val component = ComponentName(context, PconTacticalWidget::class.java)
+            val ids = manager.getAppWidgetIds(component)
+            if (ids.isEmpty()) return
+
+            val views = buildRemoteViews(context, profile, route, status)
+            for (id in ids) {
+                manager.updateAppWidget(id, views)
+            }
+        }
+
+        private fun buildRemoteViews(
+            context: Context,
+            profile: PcProfile?,
+            route: ConnectionRoute,
+            status: StatusResponse?
+        ): RemoteViews {
+            val rv = RemoteViews(context.packageName, R.layout.widget_pcon_tactical)
+            val openAppIntent = openAppPendingIntent(context)
+            rv.setOnClickPendingIntent(R.id.widget_header_open, openAppIntent)
+            rv.setOnClickPendingIntent(R.id.widget_btn_refresh, actionPendingIntent(context, ACTION_REFRESH, 101))
+
+            if (profile == null) {
+                rv.setTextViewText(R.id.widget_pc_name, "PCON")
+                rv.setImageViewResource(R.id.widget_status_dot, R.drawable.dot_widget_offline)
+                rv.setTextViewText(R.id.widget_status_pill, "Not Paired")
+                rv.setTextColor(R.id.widget_status_pill, Color.parseColor("#94A3B8"))
+                rv.setInt(R.id.widget_status_pill, "setBackgroundResource", R.drawable.bg_widget_pill_offline)
+
+                rv.setViewVisibility(R.id.widget_slot_telemetry, View.GONE)
+                rv.setViewVisibility(R.id.widget_slot_timer, View.GONE)
+                rv.setViewVisibility(R.id.widget_slot_offline_wake, View.VISIBLE)
+                rv.setTextViewText(R.id.widget_slot_offline_wake, "Tap to Pair Windows PC")
+                rv.setOnClickPendingIntent(R.id.widget_slot_offline_wake, openAppIntent)
+
+                styleButtons(context, rv, online = false, hasProfile = false)
+                return rv
+            }
+
+            val isOnline = route != ConnectionRoute.OFFLINE
+            val pending = status?.pendingAction
+
+            rv.setTextViewText(R.id.widget_pc_name, profile.name)
+
+            // Status Dot & Pill
+            when {
+                !isOnline -> {
+                    rv.setImageViewResource(R.id.widget_status_dot, R.drawable.dot_widget_offline)
+                    rv.setTextViewText(R.id.widget_status_pill, "Offline")
+                    rv.setTextColor(R.id.widget_status_pill, Color.parseColor("#94A3B8"))
+                    rv.setInt(R.id.widget_status_pill, "setBackgroundResource", R.drawable.bg_widget_pill_offline)
+                }
+
+                pending != null -> {
+                    rv.setImageViewResource(R.id.widget_status_dot, R.drawable.dot_widget_timer)
+                    rv.setTextViewText(R.id.widget_status_pill, "Timer Active")
+                    rv.setTextColor(R.id.widget_status_pill, Color.parseColor("#FCD34D"))
+                    rv.setInt(R.id.widget_status_pill, "setBackgroundResource", R.drawable.bg_widget_pill_timer)
+                }
+
+                route == ConnectionRoute.WAN -> {
+                    rv.setImageViewResource(R.id.widget_status_dot, R.drawable.dot_widget_wan)
+                    rv.setTextViewText(R.id.widget_status_pill, "Online · WAN")
+                    rv.setTextColor(R.id.widget_status_pill, Color.parseColor("#38BDF8"))
+                    rv.setInt(R.id.widget_status_pill, "setBackgroundResource", R.drawable.bg_widget_pill_wan)
+                }
+
+                else -> {
+                    rv.setImageViewResource(R.id.widget_status_dot, R.drawable.dot_widget_online)
+                    rv.setTextViewText(R.id.widget_status_pill, "Online · LAN")
+                    rv.setTextColor(R.id.widget_status_pill, Color.parseColor("#22C55E"))
+                    rv.setInt(R.id.widget_status_pill, "setBackgroundResource", R.drawable.bg_widget_pill_online)
+                }
+            }
+
+            // Middle dynamic slot: Timer -> Offline Wake -> Telemetry Bars
+            when {
+                !isOnline -> {
+                    rv.setViewVisibility(R.id.widget_slot_telemetry, View.GONE)
+                    rv.setViewVisibility(R.id.widget_slot_timer, View.GONE)
+                    rv.setViewVisibility(R.id.widget_slot_offline_wake, View.VISIBLE)
+                    rv.setTextViewText(R.id.widget_slot_offline_wake, "Wake ${profile.name}")
+                    rv.setOnClickPendingIntent(
+                        R.id.widget_slot_offline_wake,
+                        actionPendingIntent(context, ACTION_WAKE, 102)
+                    )
+                }
+
+                pending != null -> {
+                    rv.setViewVisibility(R.id.widget_slot_telemetry, View.GONE)
+                    rv.setViewVisibility(R.id.widget_slot_offline_wake, View.GONE)
+                    rv.setViewVisibility(R.id.widget_slot_timer, View.VISIBLE)
+                    rv.setTextViewText(
+                        R.id.widget_timer_text,
+                        "${pending.action.label} in ${formatCompactTime(pending.remainingSeconds)}"
+                    )
+                    rv.setOnClickPendingIntent(
+                        R.id.widget_btn_cancel_timer,
+                        actionPendingIntent(context, ACTION_CANCEL_TIMER, 106)
+                    )
+                }
+
+                else -> {
+                    rv.setViewVisibility(R.id.widget_slot_timer, View.GONE)
+                    rv.setViewVisibility(R.id.widget_slot_offline_wake, View.GONE)
+                    rv.setViewVisibility(R.id.widget_slot_telemetry, View.VISIBLE)
+
+                    val t = status?.telemetry
+                    if (t != null) {
+                        val cpuInt = t.cpuPercent.toInt().coerceIn(0, 100)
+                        val ramPct = if (t.ramTotalMb > 0) {
+                            ((t.ramUsedMb * 100L) / t.ramTotalMb).toInt().coerceIn(0, 100)
+                        } else {
+                            0
+                        }
+                        val cpuColor = when {
+                            cpuInt >= 85 -> Color.parseColor("#EF4444")
+                            cpuInt >= 65 -> Color.parseColor("#F59E0B")
+                            else -> Color.parseColor("#22C55E")
+                        }
+                        rv.setTextViewText(R.id.widget_cpu_text, "${cpuInt}%")
+                        rv.setTextColor(R.id.widget_cpu_text, cpuColor)
+                        rv.setProgressBar(R.id.widget_cpu_bar, 100, cpuInt.coerceAtLeast(2), false)
+
+                        val usedGb = t.ramUsedMb / 1024.0
+                        val totalGb = t.ramTotalMb / 1024.0
+                        rv.setTextViewText(
+                            R.id.widget_ram_text,
+                            String.format(Locale.US, "%.1f / %.0fG", usedGb, totalGb)
+                        )
+                        rv.setProgressBar(R.id.widget_ram_bar, 100, ramPct.coerceAtLeast(2), false)
+                    } else {
+                        rv.setTextViewText(R.id.widget_cpu_text, "--")
+                        rv.setProgressBar(R.id.widget_cpu_bar, 100, 0, false)
+                        rv.setTextViewText(R.id.widget_ram_text, "--")
+                        rv.setProgressBar(R.id.widget_ram_bar, 100, 0, false)
+                    }
+                }
+            }
+
+            styleButtons(context, rv, online = isOnline, hasProfile = true)
+            return rv
+        }
+
+        private fun styleButtons(
+            context: Context,
+            rv: RemoteViews,
+            online: Boolean,
+            hasProfile: Boolean
+        ) {
+            val openApp = openAppPendingIntent(context)
+
+            // Wake button (always active whenever a PC is paired)
+            if (hasProfile) {
+                rv.setInt(R.id.widget_btn_wake, "setBackgroundResource", R.drawable.bg_widget_btn_emerald)
+                rv.setTextColor(R.id.widget_btn_wake, Color.parseColor("#22C55E"))
+                rv.setOnClickPendingIntent(R.id.widget_btn_wake, actionPendingIntent(context, ACTION_WAKE, 201))
+            } else {
+                rv.setInt(R.id.widget_btn_wake, "setBackgroundResource", R.drawable.bg_widget_btn_disabled)
+                rv.setTextColor(R.id.widget_btn_wake, Color.parseColor("#64748B"))
+                rv.setOnClickPendingIntent(R.id.widget_btn_wake, openApp)
+            }
+
+            if (online && hasProfile) {
+                rv.setInt(R.id.widget_btn_lock, "setBackgroundResource", R.drawable.bg_widget_btn_indigo)
+                rv.setTextColor(R.id.widget_btn_lock, Color.parseColor("#818CF8"))
+                rv.setOnClickPendingIntent(R.id.widget_btn_lock, actionPendingIntent(context, ACTION_LOCK, 202))
+
+                rv.setInt(R.id.widget_btn_sleep, "setBackgroundResource", R.drawable.bg_widget_btn_cyan)
+                rv.setTextColor(R.id.widget_btn_sleep, Color.parseColor("#38BDF8"))
+                rv.setOnClickPendingIntent(R.id.widget_btn_sleep, actionPendingIntent(context, ACTION_SLEEP, 203))
+
+                rv.setInt(R.id.widget_btn_timer30, "setBackgroundResource", R.drawable.bg_widget_btn_amber)
+                rv.setTextColor(R.id.widget_btn_timer30, Color.parseColor("#F59E0B"))
+                rv.setOnClickPendingIntent(R.id.widget_btn_timer30, actionPendingIntent(context, ACTION_TIMER_30, 204))
+            } else {
+                val muted = Color.parseColor("#475569")
+                rv.setInt(R.id.widget_btn_lock, "setBackgroundResource", R.drawable.bg_widget_btn_disabled)
+                rv.setTextColor(R.id.widget_btn_lock, muted)
+                rv.setOnClickPendingIntent(R.id.widget_btn_lock, openApp)
+
+                rv.setInt(R.id.widget_btn_sleep, "setBackgroundResource", R.drawable.bg_widget_btn_disabled)
+                rv.setTextColor(R.id.widget_btn_sleep, muted)
+                rv.setOnClickPendingIntent(R.id.widget_btn_sleep, openApp)
+
+                rv.setInt(R.id.widget_btn_timer30, "setBackgroundResource", R.drawable.bg_widget_btn_disabled)
+                rv.setTextColor(R.id.widget_btn_timer30, muted)
+                rv.setOnClickPendingIntent(R.id.widget_btn_timer30, openApp)
+            }
+        }
+
+        private fun actionPendingIntent(context: Context, action: String, reqCode: Int): PendingIntent {
+            val intent = Intent(context, PconTacticalWidget::class.java).apply {
+                this.action = action
+                putExtra(EXTRA_TOKEN, getOrCreateWidgetToken(context))
+            }
+            return PendingIntent.getBroadcast(
+                context,
+                reqCode,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
+
+        private fun openAppPendingIntent(context: Context): PendingIntent {
+            val intent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            return PendingIntent.getActivity(
+                context,
+                100,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
+
+        private fun isOnWifi(context: Context): Boolean {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+            val net = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(net) ?: return false
+            return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        }
+
+        private fun formatCompactTime(totalSeconds: Long): String {
+            val s = totalSeconds.coerceAtLeast(0L)
+            val h = s / 3600
+            val m = (s % 3600) / 60
+            val sec = s % 60
+            return when {
+                h > 0 -> "${h}h ${m}m"
+                m > 0 -> "${m}m ${sec}s"
+                else -> "${sec}s"
+            }
+        }
+    }
+}
