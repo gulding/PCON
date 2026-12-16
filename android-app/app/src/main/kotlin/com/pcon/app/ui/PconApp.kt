@@ -1,5 +1,6 @@
 package com.pcon.app.ui
 
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -537,6 +538,18 @@ private fun TacticalHeroCard(
     val hostIp = live.discoveredLanIp ?: profile.lanHost
     val hostnameSub = live.status?.pcName?.takeIf { it.isNotBlank() && it != profile.name }
 
+    val serverUptime = live.status?.uptimeSeconds
+    var liveUptimeSeconds by remember(serverUptime) { mutableLongStateOf(serverUptime ?: 0L) }
+    LaunchedEffect(serverUptime, isOffline) {
+        if (isOffline || serverUptime == null) return@LaunchedEffect
+        val anchorMs = SystemClock.elapsedRealtime()
+        while (true) {
+            val elapsedSecs = (SystemClock.elapsedRealtime() - anchorMs) / 1000L
+            liveUptimeSeconds = serverUptime + elapsedSecs
+            delay(500L)
+        }
+    }
+
     Card(
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = SurfaceDark),
@@ -653,8 +666,9 @@ private fun TacticalHeroCard(
                 ) {
                     if (!isOffline && live.status != null) {
                         Text(
-                            text = "Up ${formatDuration(live.status.uptimeSeconds)}",
+                            text = "Up ${formatDuration(liveUptimeSeconds)}",
                             style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
                             color = TextSecondaryDark
                         )
                     } else {
@@ -700,17 +714,20 @@ private fun TacticalHeroCard(
                 }
             }
 
-            // Active Scheduled Timer Banner with smooth 1-second local tick
+            // Active Scheduled Timer Banner with smooth monotonic 1-second local tick
             val pending = live.status?.pendingAction
             if (pending != null) {
                 var displayRemaining by remember(pending.action, pending.executeAtUnix, pending.remainingSeconds) {
                     mutableLongStateOf(pending.remainingSeconds)
                 }
                 LaunchedEffect(pending.action, pending.executeAtUnix, pending.remainingSeconds) {
-                    displayRemaining = pending.remainingSeconds
-                    while (displayRemaining > 0L) {
-                        delay(1000L)
-                        displayRemaining = (displayRemaining - 1L).coerceAtLeast(0L)
+                    val anchorMs = SystemClock.elapsedRealtime()
+                    while (true) {
+                        val elapsedSecs = (SystemClock.elapsedRealtime() - anchorMs) / 1000L
+                        val rem = (pending.remainingSeconds - elapsedSecs).coerceAtLeast(0L)
+                        displayRemaining = rem
+                        if (rem == 0L) break
+                        delay(500L)
                     }
                 }
                 Surface(
@@ -1251,8 +1268,8 @@ private fun formatDuration(totalSeconds: Long): String {
     val minutes = (s % 3600) / 60
     val seconds = s % 60
     return when {
-        hours > 0 -> "${hours}h ${minutes}m"
-        minutes > 0 -> "${minutes}m ${seconds}s"
+        hours > 0 -> String.format(Locale.US, "%dh %02dm %02ds", hours, minutes, seconds)
+        minutes > 0 -> String.format(Locale.US, "%dm %02ds", minutes, seconds)
         else -> "${seconds}s"
     }
 }
