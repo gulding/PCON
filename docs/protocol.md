@@ -4,7 +4,7 @@
 
 PCON connects an Android app (`com.pcon.app`) to a Windows background service (`pcon-agent`) and an optional LAN Wake-on-LAN relay (`pcon-wol-relay`).
 
-- **Transport:** HTTPS (TLS 1.3 via `rustls`) on default TCP port `51820`.
+- **Transport:** HTTPS (TLS 1.2 / 1.3 via `rustls` with the `ring` provider) on default TCP port `51820`.
 - **Certificate Pinning:** On first run, `pcon-agent` generates a self-signed ECDSA P-256 leaf X.509 certificate. Its SHA-256 DER fingerprint (64 lowercase hex chars) is embedded in the pairing QR code and pinned by the Android client.
 - **Discovery (LAN):** mDNS service `_pcon._tcp.local.` advertising `version=1`, `mac`, and `name`.
 - **WAN Routing:** Built-in **Zero-Trust E2EE Cloudflare Workers Relay** (`cloud-relay/`, zero open ports, zero extra VPN apps), optional **Tailscale** (`100.x.y.z` / MagicDNS), plus built-in **Wake-on-WAN (DDNS + UDP)** and optional **`pcon-wol-relay`** for waking when offline.
@@ -103,7 +103,7 @@ Response:
 {
   "pc_name": "DESKTOP-PC",
   "uptime_seconds": 14320,
-  "version": "0.1.0",
+  "version": "0.4.0",
   "dry_run": false,
   "capabilities": {
     "sleep": true,

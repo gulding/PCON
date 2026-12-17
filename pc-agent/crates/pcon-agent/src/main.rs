@@ -133,9 +133,9 @@ enum RelayCommands {
         /// Base HTTPS URL of your deployed Cloudflare Worker (e.g. https://pcon-relay.name.workers.dev)
         #[arg(long)]
         url: String,
-        /// The PCON_RELAY_SECRET uploaded to Cloudflare via `npx wrangler secret put PCON_RELAY_SECRET`
+        /// The PCON_RELAY_SECRET uploaded to Cloudflare (or set env var PCON_RELAY_SECRET to avoid shell history)
         #[arg(long)]
-        secret: String,
+        secret: Option<String>,
         /// Optional 32-hex-char room ID (auto-generated or preserved from existing config if omitted)
         #[arg(long)]
         room_id: Option<String>,
@@ -473,7 +473,7 @@ fn cli_info(data_dir_override: Option<PathBuf>) -> Result<()> {
 async fn cli_relay_setup(
     data_dir_override: Option<PathBuf>,
     url: String,
-    secret: String,
+    secret: Option<String>,
     room_id_override: Option<String>,
     skip_check: bool,
 ) -> Result<()> {
@@ -481,9 +481,12 @@ async fn cli_relay_setup(
     if !(clean_url.starts_with("https://") || clean_url.starts_with("http://")) {
         bail!("--url must start with https:// (e.g. https://pcon-relay.yourname.workers.dev)");
     }
-    let clean_secret = secret.trim();
+    let resolved_secret = secret
+        .or_else(|| std::env::var("PCON_RELAY_SECRET").ok())
+        .unwrap_or_default();
+    let clean_secret = resolved_secret.trim();
     if clean_secret.len() < 32 {
-        bail!("--secret must be at least 32 characters (use a 64-hex-char 256-bit secret)");
+        bail!("provide a 32+ char secret via --secret or the PCON_RELAY_SECRET environment variable");
     }
 
     let data_dir = resolve_data_dir(data_dir_override.as_deref());

@@ -81,8 +81,20 @@ pub fn resolve_data_dir(explicit: Option<&Path>) -> PathBuf {
     }
     if let Ok(program_data) = std::env::var("ProgramData") {
         let service_dir = PathBuf::from(&program_data).join("PCON");
-        if service_dir.join("config.json").exists() {
-            return service_dir;
+        match fs::metadata(service_dir.join("config.json")) {
+            Ok(_) => return service_dir,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                // Directory is ACL-locked for the PCONAgent Windows Service; return it so callers
+                // fail loudly with an Administrator elevation hint instead of silently writing to LOCALAPPDATA.
+                return service_dir;
+            }
+            Err(_) => {
+                if let Err(dir_err) = fs::read_dir(&service_dir)
+                    && dir_err.kind() == std::io::ErrorKind::PermissionDenied
+                {
+                    return service_dir;
+                }
+            }
         }
     }
     if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
@@ -98,16 +110,30 @@ pub fn service_data_dir() -> PathBuf {
 }
 
 pub fn load_or_create_config(data_dir: &Path, port_override: Option<u16>) -> Result<AgentConfig> {
-    fs::create_dir_all(data_dir)
-        .with_context(|| format!("failed to create data dir {}", data_dir.display()))?;
+    fs::create_dir_all(data_dir).with_context(|| {
+        format!(
+            "failed to access data dir {} (if PCONAgent is installed as a Windows Service, re-run in PowerShell as Administrator)",
+            data_dir.display()
+        )
+    })?;
     let cfg_path = data_dir.join("config.json");
     let mut cfg = if cfg_path.exists() {
-        let raw = fs::read_to_string(&cfg_path)?;
+        let raw = fs::read_to_string(&cfg_path).with_context(|| {
+            format!(
+                "failed to read {} (re-run in PowerShell as Administrator)",
+                cfg_path.display()
+            )
+        })?;
         serde_json::from_str::<AgentConfig>(&raw).context("failed to parse config.json")?
     } else {
         let default_cfg = AgentConfig::default();
         let raw = serde_json::to_string_pretty(&default_cfg)?;
-        fs::write(&cfg_path, raw)?;
+        fs::write(&cfg_path, raw).with_context(|| {
+            format!(
+                "failed to write {} (if PCONAgent is installed as a Windows Service, re-run in PowerShell as Administrator)",
+                cfg_path.display()
+            )
+        })?;
         default_cfg
     };
 

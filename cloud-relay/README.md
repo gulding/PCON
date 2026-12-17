@@ -28,11 +28,14 @@ Write-Output $secret
 Write-Output $secret | npx wrangler secret put PCON_RELAY_SECRET
 ```
 
-Then connect your Windows PCON Agent (Admin PowerShell if installed as a Windows Service):
+Then connect your Windows PCON Agent (**Admin PowerShell** if installed as a Windows Service — using `$env:PCON_RELAY_SECRET` keeps the secret out of PowerShell command history):
 
 ```powershell
-D:\PCON\pc-agent\target\release\pcon-agent.exe relay setup --url https://pcon-relay.<your-subdomain>.workers.dev --secret $secret
+$env:PCON_RELAY_SECRET = $secret
+C:\ProgramData\PCON\pcon-agent.exe relay setup --url https://pcon-relay.<your-subdomain>.workers.dev
+Remove-Item Env:PCON_RELAY_SECRET
 Restart-Service PCONAgent
 ```
+*(If running in foreground mode instead of as a Windows Service, use `..\pc-agent\target\release\pcon-agent.exe`.)*
 
 Finally, open the **PCON** app once on your home Wi-Fi — it automatically syncs the relay URL and per-device AES-256-GCM key over pinned LAN TLS. Turn off Wi-Fi and test on 4G/5G!
