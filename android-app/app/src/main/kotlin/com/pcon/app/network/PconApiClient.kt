@@ -413,6 +413,8 @@ class PconApiClient {
     }
 
     companion object {
+        val shared: PconApiClient by lazy { PconApiClient() }
+
         fun defaultPhoneName(): String {
             val brand = Build.MANUFACTURER?.trim().orEmpty()
             val model = Build.MODEL?.trim().orEmpty()

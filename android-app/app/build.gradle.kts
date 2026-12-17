@@ -14,13 +14,16 @@ android {
     applicationId = "com.pcon.app"
     minSdk = 26
     targetSdk = 36
-    versionCode = 7
-    versionName = "0.3.0"
+    versionCode = 8
+    versionName = "0.3.1"
   }
 
   buildTypes {
     release {
-      isMinifyEnabled = false
+      isMinifyEnabled = true
+      isShrinkResources = true
+      // Reuse local debug keystore so personal sideloads update in place without re-pairing
+      signingConfig = signingConfigs.getByName("debug")
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
     }
   }

@@ -38,7 +38,8 @@ impl StoredDevice {
 
 pub struct PairedDeviceStore {
     file_path: PathBuf,
-    devices: Mutex<HashMap<String, StoredDevice>>,
+    // Stores parsed VerifyingKey alongside metadata so hot-path auth avoids repeated Base64/ASN.1 decoding.
+    devices: Mutex<HashMap<String, (StoredDevice, VerifyingKey)>>,
 }
 
 impl PairedDeviceStore {
@@ -51,7 +52,9 @@ impl PairedDeviceStore {
             let list: Vec<StoredDevice> =
                 serde_json::from_str(&raw).context("failed to parse paired_devices.json")?;
             for dev in list {
-                map.insert(dev.device_id.clone(), dev);
+                if let Ok(vk) = parse_public_key_spki_b64(&dev.public_key_spki_b64) {
+                    map.insert(dev.device_id.clone(), (dev, vk));
+                }
             }
         }
         Ok(Self {
@@ -60,8 +63,8 @@ impl PairedDeviceStore {
         })
     }
 
-    fn persist_locked(&self, map: &HashMap<String, StoredDevice>) -> Result<()> {
-        let mut list: Vec<&StoredDevice> = map.values().collect();
+    fn persist_locked(&self, map: &HashMap<String, (StoredDevice, VerifyingKey)>) -> Result<()> {
+        let mut list: Vec<&StoredDevice> = map.values().map(|(d, _)| d).collect();
         list.sort_by_key(|d| d.paired_at_unix);
         let raw = serde_json::to_string_pretty(&list)?;
         let tmp_path = self.file_path.with_extension("json.tmp");
@@ -75,8 +78,7 @@ impl PairedDeviceStore {
         device_name: String,
         public_key_spki_b64: String,
     ) -> Result<StoredDevice> {
-        // Validate key parses cleanly before storing
-        let _ = parse_public_key_spki_b64(&public_key_spki_b64)?;
+        let vk = parse_public_key_spki_b64(&public_key_spki_b64)?;
 
         let dev = StoredDevice {
             device_id: Uuid::new_v4().to_string(),
@@ -87,21 +89,20 @@ impl PairedDeviceStore {
         };
 
         let mut map = self.devices.lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(dev.device_id.clone(), dev.clone());
+        map.insert(dev.device_id.clone(), (dev.clone(), vk));
         self.persist_locked(&map)?;
         Ok(dev)
     }
 
     pub fn get_verifying_key(&self, device_id: &str) -> Option<(String, VerifyingKey)> {
         let map = self.devices.lock().unwrap_or_else(|e| e.into_inner());
-        let dev = map.get(device_id)?;
-        let vk = parse_public_key_spki_b64(&dev.public_key_spki_b64).ok()?;
-        Some((dev.device_name.clone(), vk))
+        let (dev, vk) = map.get(device_id)?;
+        Some((dev.device_name.clone(), *vk))
     }
 
     pub fn touch_last_seen(&self, device_id: &str) {
         let mut map = self.devices.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(dev) = map.get_mut(device_id) {
+        if let Some((dev, _)) = map.get_mut(device_id) {
             let now = now_unix_secs();
             // Throttle disk writes to at most once every 60 seconds per device
             let should_persist = dev
@@ -117,7 +118,7 @@ impl PairedDeviceStore {
 
     pub fn list(&self) -> Vec<PairedDeviceInfo> {
         let map = self.devices.lock().unwrap_or_else(|e| e.into_inner());
-        let mut list: Vec<PairedDeviceInfo> = map.values().map(StoredDevice::to_info).collect();
+        let mut list: Vec<PairedDeviceInfo> = map.values().map(|(d, _)| d.to_info()).collect();
         list.sort_by_key(|d| d.paired_at_unix);
         list
     }

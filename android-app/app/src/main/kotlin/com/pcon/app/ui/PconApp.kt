@@ -105,6 +105,7 @@ import com.pcon.app.crypto.BiometricHelper
 import com.pcon.app.model.ConnectionRoute
 import com.pcon.app.model.PcLiveState
 import com.pcon.app.model.PcProfile
+import com.pcon.app.model.PendingAction
 import com.pcon.app.model.PowerAction
 import com.pcon.app.model.SystemTelemetry
 import com.pcon.app.ui.theme.AmberAccent
@@ -119,6 +120,18 @@ import com.pcon.app.ui.theme.SurfaceDark
 import com.pcon.app.ui.theme.SurfaceVariantDark
 import com.pcon.app.ui.theme.TextSecondaryDark
 import java.util.Locale
+
+private val QUICK_TIMER_PRESETS = listOf(15L to "15m", 30L to "30m", 60L to "1h", 120L to "2h")
+private val SCHEDULE_TIMER_ACTIONS = listOf(
+    PowerAction.SHUTDOWN,
+    PowerAction.SLEEP,
+    PowerAction.HIBERNATE,
+    PowerAction.RESTART,
+    PowerAction.LOCK
+)
+private val SCHEDULE_DELAY_PRESETS = listOf(5L, 15L, 30L, 60L, 120L)
+private val TILE_SHAPE = RoundedCornerShape(16.dp)
+private val TILE_ICON_SHAPE = RoundedCornerShape(11.dp)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -555,18 +568,6 @@ private fun TacticalHeroCard(
     }
     val showSensitiveNet = !profile.hideNetworkInfo || peekSecondsLeft > 0
 
-    val serverUptime = live.status?.uptimeSeconds
-    var liveUptimeSeconds by remember(serverUptime) { mutableLongStateOf(serverUptime ?: 0L) }
-    LaunchedEffect(serverUptime, isOffline) {
-        if (isOffline || serverUptime == null) return@LaunchedEffect
-        val anchorMs = SystemClock.elapsedRealtime()
-        while (true) {
-            val elapsedSecs = (SystemClock.elapsedRealtime() - anchorMs) / 1000L
-            liveUptimeSeconds = serverUptime + elapsedSecs
-            delay(500L)
-        }
-    }
-
     Card(
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = SurfaceDark),
@@ -718,12 +719,7 @@ private fun TacticalHeroCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (!isOffline && live.status != null) {
-                        Text(
-                            text = "Up ${formatDuration(liveUptimeSeconds)}",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = TextSecondaryDark
-                        )
+                        LiveUptimeText(serverUptimeSeconds = live.status.uptimeSeconds)
                     } else if (showSensitiveNet) {
                         Text(
                             text = profile.macAddress,
@@ -777,63 +773,90 @@ private fun TacticalHeroCard(
                 }
             }
 
-            // Active Scheduled Timer Banner with smooth monotonic 1-second local tick
+            // Active Scheduled Timer Banner isolated so only the countdown text recomposes each second
             val pending = live.status?.pendingAction
             if (pending != null) {
-                var displayRemaining by remember(pending.action, pending.executeAtUnix, pending.remainingSeconds) {
-                    mutableLongStateOf(pending.remainingSeconds)
-                }
-                LaunchedEffect(pending.action, pending.executeAtUnix, pending.remainingSeconds) {
-                    val anchorMs = SystemClock.elapsedRealtime()
-                    while (true) {
-                        val elapsedSecs = (SystemClock.elapsedRealtime() - anchorMs) / 1000L
-                        val rem = (pending.remainingSeconds - elapsedSecs).coerceAtLeast(0L)
-                        displayRemaining = rem
-                        if (rem == 0L) break
-                        delay(500L)
-                    }
-                }
-                Surface(
-                    color = AmberAccent.copy(alpha = 0.14f),
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, AmberAccent.copy(alpha = 0.48f)),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Schedule,
-                                contentDescription = null,
-                                tint = AmberAccent,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Text(
-                                text = "${pending.action.label} in ${formatDuration(displayRemaining)}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = AmberAccent,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                        TextButton(
-                            onClick = onCancelTimer,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                        ) {
-                            Icon(Icons.Rounded.Cancel, null, tint = RedAccent, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Cancel", color = RedAccent, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
+                PendingTimerBanner(pending = pending, onCancelTimer = onCancelTimer)
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveUptimeText(serverUptimeSeconds: Long) {
+    var liveUptimeSeconds by remember(serverUptimeSeconds) { mutableLongStateOf(serverUptimeSeconds) }
+    LaunchedEffect(serverUptimeSeconds) {
+        val anchorMs = SystemClock.elapsedRealtime()
+        while (true) {
+            val elapsedSecs = (SystemClock.elapsedRealtime() - anchorMs) / 1000L
+            liveUptimeSeconds = serverUptimeSeconds + elapsedSecs
+            delay(1000L)
+        }
+    }
+    Text(
+        text = "Up ${formatDuration(liveUptimeSeconds)}",
+        style = MaterialTheme.typography.labelSmall,
+        fontFamily = FontFamily.Monospace,
+        color = TextSecondaryDark
+    )
+}
+
+@Composable
+private fun PendingTimerBanner(
+    pending: PendingAction,
+    onCancelTimer: () -> Unit
+) {
+    var displayRemaining by remember(pending.action, pending.executeAtUnix, pending.remainingSeconds) {
+        mutableLongStateOf(pending.remainingSeconds)
+    }
+    LaunchedEffect(pending.action, pending.executeAtUnix, pending.remainingSeconds) {
+        val anchorMs = SystemClock.elapsedRealtime()
+        while (true) {
+            val elapsedSecs = (SystemClock.elapsedRealtime() - anchorMs) / 1000L
+            val rem = (pending.remainingSeconds - elapsedSecs).coerceAtLeast(0L)
+            displayRemaining = rem
+            if (rem == 0L) break
+            delay(1000L)
+        }
+    }
+    Surface(
+        color = AmberAccent.copy(alpha = 0.14f),
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, AmberAccent.copy(alpha = 0.48f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Schedule,
+                    contentDescription = null,
+                    tint = AmberAccent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = "${pending.action.label} in ${formatDuration(displayRemaining)}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = AmberAccent,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            TextButton(
+                onClick = onCancelTimer,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+            ) {
+                Icon(Icons.Rounded.Cancel, null, tint = RedAccent, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Cancel", color = RedAccent, fontWeight = FontWeight.Bold)
             }
         }
     }
@@ -952,25 +975,26 @@ private fun TacticalActionTile(
     onClick: () -> Unit
 ) {
     val tileAlpha = if (enabled) 1f else 0.36f
-    val shape = RoundedCornerShape(16.dp)
-    val glowBrush = Brush.radialGradient(
-        colors = listOf(
-            accent.copy(alpha = 0.18f),
-            SurfaceDark
-        ),
-        center = Offset(36f, 36f),
-        radius = 260f
-    )
+    val glowBrush = remember(accent) {
+        Brush.radialGradient(
+            colors = listOf(
+                accent.copy(alpha = 0.18f),
+                SurfaceDark
+            ),
+            center = Offset(36f, 36f),
+            radius = 260f
+        )
+    }
 
     Box(
         modifier = modifier
             .alpha(tileAlpha)
-            .clip(shape)
+            .clip(TILE_SHAPE)
             .background(glowBrush)
             .border(
                 width = 1.dp,
                 color = if (enabled) accent.copy(alpha = 0.28f) else BorderSubtleDark,
-                shape = shape
+                shape = TILE_SHAPE
             )
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 13.dp)
@@ -982,9 +1006,9 @@ private fun TacticalActionTile(
             Box(
                 modifier = Modifier
                     .size(38.dp)
-                    .clip(RoundedCornerShape(11.dp))
+                    .clip(TILE_ICON_SHAPE)
                     .background(accent.copy(alpha = 0.16f))
-                    .border(1.dp, accent.copy(alpha = 0.30f), RoundedCornerShape(11.dp)),
+                    .border(1.dp, accent.copy(alpha = 0.30f), TILE_ICON_SHAPE),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
@@ -1020,8 +1044,6 @@ private fun QuickTimerStrip(
     onQuickSchedule: (Long) -> Unit,
     onCustomClick: () -> Unit
 ) {
-    val presets = listOf(15L to "15m", 30L to "30m", 60L to "1h", 120L to "2h")
-
     Card(
         modifier = Modifier.alpha(if (enabled) 1f else 0.38f),
         shape = RoundedCornerShape(18.dp),
@@ -1061,7 +1083,7 @@ private fun QuickTimerStrip(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                presets.forEach { (mins, label) ->
+                QUICK_TIMER_PRESETS.forEach { (mins, label) ->
                     Surface(
                         onClick = { if (enabled) onQuickSchedule(mins) },
                         enabled = enabled,
@@ -1249,15 +1271,6 @@ private fun ScheduleTimerDialog(
     var minutesText by remember { mutableStateOf("30") }
     var selectedPresetMinutes by remember { mutableLongStateOf(30L) }
 
-    val timerActions = listOf(
-        PowerAction.SHUTDOWN,
-        PowerAction.SLEEP,
-        PowerAction.HIBERNATE,
-        PowerAction.RESTART,
-        PowerAction.LOCK
-    )
-    val presets = listOf(5L, 15L, 30L, 60L, 120L)
-
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Schedule Timer ($pcName)") },
@@ -1265,7 +1278,7 @@ private fun ScheduleTimerDialog(
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("Action", style = MaterialTheme.typography.labelMedium, color = TextSecondaryDark)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(timerActions) { act ->
+                    items(SCHEDULE_TIMER_ACTIONS) { act ->
                         FilterChip(
                             selected = selectedAction == act,
                             onClick = { selectedAction = act },
@@ -1276,7 +1289,7 @@ private fun ScheduleTimerDialog(
 
                 Text("Delay", style = MaterialTheme.typography.labelMedium, color = TextSecondaryDark)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(presets) { mins ->
+                    items(SCHEDULE_DELAY_PRESETS) { mins ->
                         FilterChip(
                             selected = selectedPresetMinutes == mins,
                             onClick = {

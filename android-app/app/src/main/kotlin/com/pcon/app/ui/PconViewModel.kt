@@ -29,7 +29,7 @@ import kotlinx.coroutines.launch
 class PconViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = PcRepository(application)
-    private val apiClient = PconApiClient()
+    private val apiClient = PconApiClient.shared
     private val mdns = MdnsDiscovery(application)
 
     val profiles: StateFlow<List<PcProfile>> = repository.profiles

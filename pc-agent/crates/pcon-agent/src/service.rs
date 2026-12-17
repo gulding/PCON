@@ -1,7 +1,7 @@
 #[cfg(windows)]
 pub mod win_service {
     use crate::config::service_data_dir;
-    use anyhow::{Context, Result, bail};
+    use anyhow::{Context, Result};
     use std::ffi::OsString;
     use std::path::PathBuf;
     use std::process::Command;
@@ -258,10 +258,5 @@ pub mod win_service {
 
         println!("Uninstalled Windows Service '{SERVICE_NAME}' and removed firewall rule.");
         Ok(())
-    }
-
-    #[allow(dead_code)]
-    fn _ensure_bail_used() -> Result<()> {
-        bail!("unused")
     }
 }

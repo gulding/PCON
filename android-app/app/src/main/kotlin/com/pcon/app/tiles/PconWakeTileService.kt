@@ -54,7 +54,7 @@ class PconWakeTileService : TileService() {
 
         val onWifi = isOnWifi(applicationContext)
         scope.launch {
-            val result = PconApiClient().wakePc(pc, onWifi = onWifi)
+            val result = PconApiClient.shared.wakePc(pc, onWifi = onWifi)
             withContext(Dispatchers.Main) {
                 val msg = result.getOrElse { it.message ?: "Wake failed" }
                 Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()

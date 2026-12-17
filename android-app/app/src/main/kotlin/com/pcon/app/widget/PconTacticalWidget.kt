@@ -167,7 +167,7 @@ class PconTacticalWidget : AppWidgetProvider() {
         )
 
         private val widgetScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        private val sharedApiClient = PconApiClient()
+        private val sharedApiClient: PconApiClient get() = PconApiClient.shared
 
         @Volatile
         private var cachedToken: String? = null

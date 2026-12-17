@@ -15,6 +15,7 @@ import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.security.spec.ECGenParameterSpec
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.SSLContext
@@ -22,6 +23,7 @@ import javax.net.ssl.X509TrustManager
 
 object PconCrypto {
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+    private val privateKeyCache = ConcurrentHashMap<String, PrivateKey>()
 
     fun sha256Bytes(data: ByteArray): ByteArray =
         MessageDigest.getInstance("SHA-256").digest(data)
@@ -89,9 +91,11 @@ object PconCrypto {
         nonce: String,
         body: ByteArray
     ): String {
-        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val privateKey = keyStore.getKey(alias, null) as? PrivateKey
-            ?: error("Keystore private key not found for alias '$alias'")
+        val privateKey = privateKeyCache.computeIfAbsent(alias) { keyAlias ->
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            keyStore.getKey(keyAlias, null) as? PrivateKey
+                ?: error("Keystore private key not found for alias '$keyAlias'")
+        }
 
         val payload = canonicalSigningPayload(method, pathAndQuery, timestampSeconds, nonce, body)
         val sig = Signature.getInstance("SHA256withECDSA")
@@ -102,6 +106,7 @@ object PconCrypto {
     }
 
     fun deleteKey(alias: String) {
+        privateKeyCache.remove(alias)
         runCatching {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
             if (keyStore.containsAlias(alias)) {

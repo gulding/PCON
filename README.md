@@ -36,10 +36,10 @@ Output binaries:
 ### 2. Build the Android App (Kotlin + Jetpack Compose)
 ```powershell
 cd android-app
-.\gradlew.bat testDebugUnitTest assembleDebug
+.\gradlew.bat testDebugUnitTest assembleRelease
 ```
-Output APK:
-- `android-app\app\build\outputs\apk\debug\app-debug.apk`
+Output APK (R8-minified, ~2.7 MB):
+- `android-app\app\build\outputs\apk\release\app-release.apk`
 
 ### 3. Test Safely (`--dry-run`) & Pair
 ```powershell

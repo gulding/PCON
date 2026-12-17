@@ -283,11 +283,19 @@ private fun QrCameraView(
                         )
                     }
 
+                    var reusableBuffer = ByteArray(0)
                     analysis.setAnalyzer(analyzerExecutor) { imageProxy ->
-                        decodeQrFromProxy(reader, imageProxy)?.let { text ->
-                            if (text.trim().startsWith("{") && scannedOnce.compareAndSet(false, true)) {
-                                ContextCompat.getMainExecutor(ctx).execute {
-                                    onCodeScanned(text)
+                        val plane = imageProxy.planes.firstOrNull()
+                        if (plane != null) {
+                            val needed = plane.buffer.remaining()
+                            if (reusableBuffer.size < needed) {
+                                reusableBuffer = ByteArray(needed)
+                            }
+                            decodeQrFromProxy(reader, imageProxy, reusableBuffer)?.let { text ->
+                                if (text.trim().startsWith("{") && scannedOnce.compareAndSet(false, true)) {
+                                    ContextCompat.getMainExecutor(ctx).execute {
+                                        onCodeScanned(text)
+                                    }
                                 }
                             }
                         }
@@ -317,14 +325,22 @@ private fun QrCameraView(
     }
 }
 
-private fun decodeQrFromProxy(reader: MultiFormatReader, image: ImageProxy): String? {
+private fun decodeQrFromProxy(
+    reader: MultiFormatReader,
+    image: ImageProxy,
+    bufferOut: ByteArray
+): String? {
     val plane = image.planes.firstOrNull() ?: return null
     val buffer = plane.buffer
-    val data = ByteArray(buffer.remaining())
-    buffer.get(data)
+    val len = buffer.remaining()
+    buffer.get(bufferOut, 0, len)
     val width = image.width
     val height = image.height
-    val source = PlanarYUVLuminanceSource(data, width, height, 0, 0, width, height, false)
+    // Crop to center 70% region matching the viewfinder reticle for faster decoding
+    val cropSize = (minOf(width, height) * 0.72f).toInt().coerceAtLeast(120)
+    val left = ((width - cropSize) / 2).coerceAtLeast(0)
+    val top = ((height - cropSize) / 2).coerceAtLeast(0)
+    val source = PlanarYUVLuminanceSource(bufferOut, width, height, left, top, cropSize, cropSize, false)
     val bitmap = BinaryBitmap(HybridBinarizer(source))
     return try {
         reader.decodeWithState(bitmap).text

@@ -359,11 +359,10 @@ async fn cli_devices_revoke(
             .header(HEADER_LOCAL_ADMIN, &admin_token)
             .send()
             .await
+            && resp.status().is_success()
         {
-            if resp.status().is_success() {
-                println!("Revoked device '{device_id}' in running agent.");
-                return Ok(());
-            }
+            println!("Revoked device '{device_id}' in running agent.");
+            return Ok(());
         }
     }
 
