@@ -1,0 +1,13 @@
+name = "pcon-relay"
+main = "src/index.ts"
+compatibility_date = "2026-04-07"
+
+[durable_objects]
+bindings = [
+  { name = "PCON_ROOM", class_name = "PconRoom" }
+]
+
+# SQLite-backed Durable Objects are required on the Cloudflare Workers Free Plan.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PconRoom"]

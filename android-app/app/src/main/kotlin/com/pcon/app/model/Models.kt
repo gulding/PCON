@@ -59,12 +59,24 @@ data class PcProfile(
     val wanWolPort: Int = 9,
     val wanRelayCertFingerprint: String = "",
     val requireBiometrics: Boolean = false,
-    val hideNetworkInfo: Boolean = false
-)
+    val hideNetworkInfo: Boolean = false,
+    val relayUrl: String = "",
+    val relayRoomId: String = "",
+    val relayClientToken: String = "",
+    val relayE2eeKeyB64: String = "",
+    val relayConfigHash: String = ""
+) {
+    val hasCloudRelay: Boolean
+        get() = relayUrl.isNotBlank() &&
+            relayRoomId.isNotBlank() &&
+            relayClientToken.isNotBlank() &&
+            relayE2eeKeyB64.isNotBlank()
+}
 
 enum class ConnectionRoute(val label: String) {
     LAN("Online · LAN"),
     WAN("Online · WAN"),
+    RELAY("Online · Relay"),
     OFFLINE("Offline")
 }
 
@@ -107,13 +119,49 @@ data class PowerCapabilities(
 )
 
 @Serializable
+data class RelayClientConfig(
+    val enabled: Boolean = false,
+    @SerialName("relay_url") val relayUrl: String = "",
+    @SerialName("room_id") val roomId: String = "",
+    @SerialName("client_token") val clientToken: String = "",
+    @SerialName("e2ee_key_b64") val e2eeKeyB64: String = "",
+    @SerialName("config_hash") val configHash: String = ""
+)
+
+@Serializable
+data class RelayEnvelope(
+    val v: Int = 1,
+    @SerialName("req_id") val reqId: String,
+    @SerialName("device_id") val deviceId: String,
+    @SerialName("nonce_b64") val nonceB64: String,
+    @SerialName("ct_b64") val ctB64: String
+)
+
+@Serializable
+data class RelayInnerRequest(
+    val method: String,
+    val path: String,
+    val timestamp: Long,
+    val nonce: String,
+    val signature: String,
+    val body: String = ""
+)
+
+@Serializable
+data class RelayInnerResponse(
+    val status: Int,
+    val body: String = ""
+)
+
+@Serializable
 data class PairResponse(
     @SerialName("device_id") val deviceId: String,
     @SerialName("pc_name") val pcName: String,
     val mac: String,
     val broadcast: String,
     @SerialName("wan_host") val wanHost: String? = null,
-    val capabilities: PowerCapabilities = PowerCapabilities()
+    val capabilities: PowerCapabilities = PowerCapabilities(),
+    val relay: RelayClientConfig? = null
 )
 
 @Serializable
@@ -146,7 +194,8 @@ data class StatusResponse(
     @SerialName("dry_run") val dryRun: Boolean = false,
     val capabilities: PowerCapabilities = PowerCapabilities(),
     @SerialName("pending_action") val pendingAction: PendingAction? = null,
-    val telemetry: SystemTelemetry? = null
+    val telemetry: SystemTelemetry? = null,
+    @SerialName("relay_config_hash") val relayConfigHash: String? = null
 )
 
 @Serializable

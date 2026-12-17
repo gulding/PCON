@@ -66,6 +66,35 @@ class PcRepository(context: Context) {
     }
 
     @Synchronized
+    fun updateRelayConfigIfPresent(
+        profileId: String,
+        relayUrl: String,
+        roomId: String,
+        clientToken: String,
+        e2eeKeyB64: String,
+        configHash: String
+    ): PcProfile? {
+        val current = _profiles.value
+        val existingIdx = current.indexOfFirst { it.id == profileId }
+        if (existingIdx < 0) return null
+        val existing = current[existingIdx]
+        val merged = existing.copy(
+            relayUrl = relayUrl.trim().trimEnd('/'),
+            relayRoomId = roomId.trim(),
+            relayClientToken = clientToken.trim(),
+            relayE2eeKeyB64 = e2eeKeyB64.trim(),
+            relayConfigHash = configHash.trim()
+        )
+        if (merged == existing) return existing
+        val updated = current.toMutableList().apply {
+            set(existingIdx, merged)
+        }
+        saveToDisk(updated)
+        _profiles.value = updated
+        return merged
+    }
+
+    @Synchronized
     fun delete(profileId: String) {
         val existing = _profiles.value.firstOrNull { it.id == profileId }
         if (existing != null) {

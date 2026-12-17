@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u32 = 1;
+pub const RELAY_ENVELOPE_VERSION: u32 = 1;
 pub const DEFAULT_AGENT_PORT: u16 = 51820;
 pub const DEFAULT_RELAY_PORT: u16 = 51821;
 pub const MDNS_SERVICE_TYPE: &str = "_pcon._tcp.local.";
@@ -10,6 +11,7 @@ pub const HEADER_TIMESTAMP: &str = "x-pcon-timestamp";
 pub const HEADER_NONCE: &str = "x-pcon-nonce";
 pub const HEADER_SIGNATURE: &str = "x-pcon-signature";
 pub const HEADER_LOCAL_ADMIN: &str = "x-pcon-local-admin";
+pub const HEADER_RELAY_TOKEN: &str = "x-pcon-relay-token";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -79,6 +81,8 @@ pub struct StatusResponse {
     pub pending_action: Option<PendingAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry: Option<SystemTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_config_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,6 +119,54 @@ pub struct PairResponse {
     pub broadcast: String,
     pub wan_host: Option<String>,
     pub capabilities: PowerCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayClientConfig>,
+}
+
+/// Zero-trust cloud relay parameters distributed ONLY over pinned LAN TLS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayClientConfig {
+    pub enabled: bool,
+    #[serde(default)]
+    pub relay_url: String,
+    #[serde(default)]
+    pub room_id: String,
+    #[serde(default)]
+    pub client_token: String,
+    #[serde(default)]
+    pub e2ee_key_b64: String,
+    #[serde(default)]
+    pub config_hash: String,
+}
+
+/// Opaque AES-256-GCM envelope passed through the blind Cloudflare Workers relay.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayEnvelope {
+    pub v: u32,
+    pub req_id: String,
+    pub device_id: String,
+    pub nonce_b64: String,
+    pub ct_b64: String,
+}
+
+/// Decrypted inner RPC request sent from Android to Windows over the E2EE relay.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayInnerRequest {
+    pub method: String,
+    pub path: String,
+    pub timestamp: i64,
+    pub nonce: String,
+    pub signature: String,
+    #[serde(default)]
+    pub body: String,
+}
+
+/// Decrypted inner RPC response returned from Windows to Android over the E2EE relay.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayInnerResponse {
+    pub status: u16,
+    #[serde(default)]
+    pub body: String,
 }
 
 /// Compact QR code payload scanned by the Android app to pair in one step.

@@ -489,6 +489,9 @@ fun PconApp(
                 vm.updateProfile(updated)
                 showSettingsSheet = false
             },
+            onSyncRelay = {
+                vm.syncRelayConfig(selectedPc)
+            },
             onDelete = { id ->
                 vm.deleteProfile(id)
                 showSettingsSheet = false
@@ -624,6 +627,7 @@ private fun TacticalHeroCard(
                             }
                         } else {
                             val networkLabel = when (live.route) {
+                                ConnectionRoute.RELAY -> "E2EE Cloud Relay"
                                 ConnectionRoute.WAN -> "Protected WAN"
                                 ConnectionRoute.LAN -> "Private LAN"
                                 ConnectionRoute.OFFLINE -> "Private network"
@@ -1334,7 +1338,7 @@ private fun ScheduleTimerDialog(
 
 private fun routeAccentColor(route: ConnectionRoute): Color = when (route) {
     ConnectionRoute.LAN -> EmeraldAccent
-    ConnectionRoute.WAN -> CyanAccent
+    ConnectionRoute.WAN, ConnectionRoute.RELAY -> CyanAccent
     ConnectionRoute.OFFLINE -> Color(0xFF64748B)
 }
 

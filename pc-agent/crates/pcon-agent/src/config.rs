@@ -7,6 +7,34 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayAgentConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub url: String,
+    pub room_id: String,
+    pub agent_token: String,
+    pub client_token: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl RelayAgentConfig {
+    pub fn is_active(&self) -> bool {
+        self.enabled
+            && !self.url.trim().is_empty()
+            && !self.room_id.trim().is_empty()
+            && !self.agent_token.trim().is_empty()
+            && !self.client_token.trim().is_empty()
+    }
+
+    pub fn config_hash(&self) -> String {
+        pcon_protocol::relay_config_hash(&self.url, &self.room_id, &self.client_token)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentConfig {
     pub pc_name: String,
     pub port: u16,
@@ -18,6 +46,8 @@ pub struct AgentConfig {
     pub broadcast_override: Option<String>,
     #[serde(default)]
     pub wan_host_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayAgentConfig>,
 }
 
 impl Default for AgentConfig {
@@ -29,6 +59,7 @@ impl Default for AgentConfig {
             lan_ip_override: None,
             broadcast_override: None,
             wan_host_override: None,
+            relay: None,
         }
     }
 }
@@ -84,6 +115,19 @@ pub fn load_or_create_config(data_dir: &Path, port_override: Option<u16>) -> Res
         cfg.port = port;
     }
     Ok(cfg)
+}
+
+pub fn save_config(data_dir: &Path, cfg: &AgentConfig) -> Result<()> {
+    fs::create_dir_all(data_dir)
+        .with_context(|| format!("failed to create data dir {}", data_dir.display()))?;
+    let cfg_path = data_dir.join("config.json");
+    let tmp_path = data_dir.join("config.json.tmp");
+    let raw = serde_json::to_string_pretty(cfg)?;
+    fs::write(&tmp_path, raw)
+        .with_context(|| format!("failed to write {}", tmp_path.display()))?;
+    fs::rename(&tmp_path, &cfg_path)
+        .with_context(|| format!("failed to replace {}", cfg_path.display()))?;
+    Ok(())
 }
 
 #[derive(Debug, Clone)]

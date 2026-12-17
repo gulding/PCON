@@ -125,11 +125,46 @@ class PconViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val discoveredIp = mdns.discoveredByMac.value[profile.macAddress.uppercase()]
-        val (route, status) = apiClient.fetchStatus(profile, discoveredLanIp = discoveredIp)
+        val onLanCapable = shouldTryLan()
+        val (route, status) = apiClient.fetchStatus(
+            profile = profile,
+            discoveredLanIp = discoveredIp,
+            onWifi = onLanCapable
+        )
 
         // Update cached LAN IP only when LAN actually succeeded, merging cleanly against latest stored profile
         if (route == ConnectionRoute.LAN && discoveredIp != null && discoveredIp != profile.lanHost && status != null) {
             repository.updateLanHostIfPresent(profile.id, discoveredIp)
+        }
+
+        // Auto-sync zero-trust Cloud Relay config over pinned LAN TLS whenever the PC's relay config hash changes
+        if (route == ConnectionRoute.LAN && status != null) {
+            val remoteHash = status.relayConfigHash.orEmpty()
+            if (remoteHash.isNotEmpty() && remoteHash != profile.relayConfigHash) {
+                apiClient.syncRelayConfigFromLan(profile, discoveredLanIp = discoveredIp)
+                    .onSuccess { relayCfg ->
+                        if (relayCfg.enabled && relayCfg.relayUrl.isNotBlank() && relayCfg.e2eeKeyB64.isNotBlank()) {
+                            repository.updateRelayConfigIfPresent(
+                                profileId = profile.id,
+                                relayUrl = relayCfg.relayUrl,
+                                roomId = relayCfg.roomId,
+                                clientToken = relayCfg.clientToken,
+                                e2eeKeyB64 = relayCfg.e2eeKeyB64,
+                                configHash = relayCfg.configHash.ifBlank { remoteHash }
+                            )
+                            _messages.tryEmit("Zero-trust Cloud Relay synced over LAN!")
+                        }
+                    }
+            } else if (remoteHash.isEmpty() && profile.relayConfigHash.isNotEmpty()) {
+                repository.updateRelayConfigIfPresent(
+                    profileId = profile.id,
+                    relayUrl = "",
+                    roomId = "",
+                    clientToken = "",
+                    e2eeKeyB64 = "",
+                    configHash = ""
+                )
+            }
         }
 
         _liveStates.update { map ->
@@ -146,6 +181,34 @@ class PconViewModel(application: Application) : AndroidViewModel(application) {
         val defaultPc = repository.firstProfile()
         if (defaultPc?.id == profile.id) {
             PconTacticalWidget.renderAll(getApplication(), defaultPc, route, status)
+        }
+    }
+
+    fun syncRelayConfig(profile: PcProfile) {
+        viewModelScope.launch {
+            val discoveredIp = mdns.discoveredByMac.value[profile.macAddress.uppercase()]
+            val res = apiClient.syncRelayConfigFromLan(profile, discoveredLanIp = discoveredIp)
+            res.onSuccess { relayCfg ->
+                if (relayCfg.enabled && relayCfg.relayUrl.isNotBlank() && relayCfg.e2eeKeyB64.isNotBlank()) {
+                    val updated = repository.updateRelayConfigIfPresent(
+                        profileId = profile.id,
+                        relayUrl = relayCfg.relayUrl,
+                        roomId = relayCfg.roomId,
+                        clientToken = relayCfg.clientToken,
+                        e2eeKeyB64 = relayCfg.e2eeKeyB64,
+                        configHash = relayCfg.configHash
+                    )
+                    _messages.tryEmit("Synced Zero-Trust Cloud Relay from ${profile.name}!")
+                    if (updated != null) {
+                        refreshProfile(updated, silent = false)
+                    }
+                } else {
+                    repository.updateRelayConfigIfPresent(profile.id, "", "", "", "", "")
+                    _messages.tryEmit("Cloud Relay is not enabled on ${profile.name} (run `pcon-agent relay setup` on PC)")
+                }
+            }.onFailure { err ->
+                _messages.tryEmit("LAN relay sync failed: ${err.message ?: "Connect to home Wi-Fi first"}")
+            }
         }
     }
 
@@ -197,7 +260,8 @@ class PconViewModel(application: Application) : AndroidViewModel(application) {
                 profile = profile,
                 action = action,
                 delaySeconds = delaySeconds,
-                discoveredLanIp = discoveredIp
+                discoveredLanIp = discoveredIp,
+                onWifi = shouldTryLan()
             )
             res.onSuccess { (route, resp) ->
                 val prefix = if (resp.dryRun) "[DRY-RUN] " else ""
@@ -233,7 +297,11 @@ class PconViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             val discoveredIp = mdns.discoveredByMac.value[target.macAddress.uppercase()]
-            val revokedRemotely = apiClient.revokeDevice(target, discoveredLanIp = discoveredIp)
+            val revokedRemotely = apiClient.revokeDevice(
+                profile = target,
+                discoveredLanIp = discoveredIp,
+                onWifi = shouldTryLan()
+            )
             repository.delete(profileId)
             _liveStates.update { it - profileId }
             val remaining = repository.firstProfile()
@@ -265,6 +333,16 @@ class PconViewModel(application: Application) : AndroidViewModel(application) {
         val caps = cm.getNetworkCapabilities(net) ?: return false
         return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
             caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }
+
+    private fun shouldTryLan(): Boolean {
+        val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return true
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
     }
 
     override fun onCleared() {

@@ -11,6 +11,10 @@ import com.pcon.app.model.PcProfile
 import com.pcon.app.model.PowerAction
 import com.pcon.app.model.PowerRequest
 import com.pcon.app.model.PowerResponse
+import com.pcon.app.model.RelayClientConfig
+import com.pcon.app.model.RelayEnvelope
+import com.pcon.app.model.RelayInnerRequest
+import com.pcon.app.model.RelayInnerResponse
 import com.pcon.app.model.StatusResponse
 import com.pcon.app.model.WakeRequest
 import com.pcon.app.model.WakeResponse
@@ -38,6 +42,18 @@ class PconApiClient {
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val pinnedClientCache = ConcurrentHashMap<String, OkHttpClient>()
+
+    /**
+     * Standard system-CA HTTPS client for the public Cloudflare Workers relay endpoint.
+     * Payload confidentiality & authenticity remain end-to-end encrypted (AES-256-GCM + ECDSA P-256).
+     */
+    private val relayHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(4000L, TimeUnit.MILLISECONDS)
+            .readTimeout(10000L, TimeUnit.MILLISECONDS)
+            .writeTimeout(6000L, TimeUnit.MILLISECONDS)
+            .build()
+    }
 
     /**
      * Reuses one base pinned OkHttpClient (shared ConnectionPool, Dispatcher, and SSLContext) per TLS fingerprint.
@@ -101,6 +117,7 @@ class PconApiClient {
                         throw IOException(apiErr?.error ?: "Pairing failed (HTTP ${resp.code})")
                     }
                     val parsed = json.decodeFromString<PairResponse>(raw)
+                    val relay = parsed.relay?.takeIf { it.enabled }
                     return@withContext PcProfile(
                         id = profileId,
                         name = parsed.pcName.ifBlank { qr.name },
@@ -111,7 +128,12 @@ class PconApiClient {
                         broadcastAddress = parsed.broadcast.ifBlank { qr.bcast },
                         certFingerprintSha256 = qr.fp.lowercase(),
                         deviceId = parsed.deviceId,
-                        keyAlias = keyAlias
+                        keyAlias = keyAlias,
+                        relayUrl = relay?.relayUrl?.trim()?.trimEnd('/').orEmpty(),
+                        relayRoomId = relay?.roomId?.trim().orEmpty(),
+                        relayClientToken = relay?.clientToken?.trim().orEmpty(),
+                        relayE2eeKeyB64 = relay?.e2eeKeyB64?.trim().orEmpty(),
+                        relayConfigHash = relay?.configHash?.trim().orEmpty()
                     )
                 }
             } catch (t: Throwable) {
@@ -123,11 +145,44 @@ class PconApiClient {
         throw lastError ?: IOException("Could not reach PC for pairing")
     }
 
-    suspend fun fetchStatus(
+    /**
+     * Fetches the PC's zero-trust cloud relay config + per-device AES-256-GCM key over direct pinned LAN TLS.
+     * Never called through the cloud relay itself.
+     */
+    suspend fun syncRelayConfigFromLan(
         profile: PcProfile,
         discoveredLanIp: String? = null
+    ): Result<RelayClientConfig> = withContext(Dispatchers.IO) {
+        val lanHosts = listOfNotNull(
+            discoveredLanIp?.takeIf { it.isNotBlank() },
+            profile.lanHost.takeIf { it.isNotBlank() }
+        ).distinct()
+        var lastError: Throwable? = null
+        for (host in lanHosts) {
+            try {
+                val cfg = signedGet(
+                    host = host,
+                    port = profile.port,
+                    path = "/api/v1/relay-config",
+                    profile = profile,
+                    connectTimeoutMs = 2000L
+                ) { raw ->
+                    json.decodeFromString<RelayClientConfig>(raw)
+                }
+                return@withContext Result.success(cfg)
+            } catch (t: Throwable) {
+                lastError = t
+            }
+        }
+        Result.failure(lastError ?: IOException("PC is not reachable on local LAN for relay sync"))
+    }
+
+    suspend fun fetchStatus(
+        profile: PcProfile,
+        discoveredLanIp: String? = null,
+        onWifi: Boolean = true
     ): Pair<ConnectionRoute, StatusResponse?> = withContext(Dispatchers.IO) {
-        val routes = buildCandidateRoutes(profile, discoveredLanIp)
+        val routes = buildCandidateRoutes(profile, discoveredLanIp, onWifi)
         for ((route, host, timeoutMs) in routes) {
             try {
                 val status = signedGet(
@@ -141,9 +196,27 @@ class PconApiClient {
                 }
                 return@withContext route to status
             } catch (_: Throwable) {
-                // Try next route (LAN -> WAN)
+                // Try next route (LAN -> Direct WAN -> Cloud Relay)
             }
         }
+
+        if (profile.hasCloudRelay) {
+            try {
+                val (code, body) = relayRequest(
+                    profile = profile,
+                    method = "GET",
+                    path = "/api/v1/status",
+                    bodyBytes = ByteArray(0)
+                )
+                if (code in 200..299) {
+                    val status = json.decodeFromString<StatusResponse>(body)
+                    return@withContext ConnectionRoute.RELAY to status
+                }
+            } catch (_: Throwable) {
+                // Relay unreachable or PC agent offline
+            }
+        }
+
         ConnectionRoute.OFFLINE to null
     }
 
@@ -152,9 +225,10 @@ class PconApiClient {
         action: PowerAction,
         delaySeconds: Long = 0L,
         message: String? = null,
-        discoveredLanIp: String? = null
+        discoveredLanIp: String? = null,
+        onWifi: Boolean = true
     ): Result<Pair<ConnectionRoute, PowerResponse>> = withContext(Dispatchers.IO) {
-        val routes = buildCandidateRoutes(profile, discoveredLanIp)
+        val routes = buildCandidateRoutes(profile, discoveredLanIp, onWifi)
         val payloadBytes = json.encodeToString(
             PowerRequest(action = action, delaySeconds = delaySeconds, message = message)
         ).toByteArray(Charsets.UTF_8)
@@ -179,7 +253,28 @@ class PconApiClient {
                 lastError = t
             }
         }
-        Result.failure(lastError ?: IOException("PC is unreachable over LAN and WAN"))
+
+        if (profile.hasCloudRelay) {
+            try {
+                val (code, body) = relayRequest(
+                    profile = profile,
+                    method = "POST",
+                    path = "/api/v1/power",
+                    bodyBytes = payloadBytes
+                )
+                if (code in 200..299) {
+                    val resp = json.decodeFromString<PowerResponse>(body)
+                    return@withContext Result.success(ConnectionRoute.RELAY to resp)
+                } else {
+                    val apiErr = runCatching { json.decodeFromString<ErrorResponse>(body) }.getOrNull()
+                    lastError = IOException(apiErr?.error ?: "Relay command rejected (HTTP $code)")
+                }
+            } catch (t: Throwable) {
+                lastError = t
+            }
+        }
+
+        Result.failure(lastError ?: IOException("PC is unreachable over LAN, WAN, and Cloud Relay"))
     }
 
     /**
@@ -187,10 +282,11 @@ class PconApiClient {
      */
     suspend fun revokeDevice(
         profile: PcProfile,
-        discoveredLanIp: String? = null
+        discoveredLanIp: String? = null,
+        onWifi: Boolean = true
     ): Boolean = withContext(Dispatchers.IO) {
         val path = "/api/v1/devices/${profile.deviceId}"
-        val routes = buildCandidateRoutes(profile, discoveredLanIp)
+        val routes = buildCandidateRoutes(profile, discoveredLanIp, onWifi)
         for ((_, host, timeoutMs) in routes) {
             try {
                 val ts = System.currentTimeMillis() / 1000L
@@ -215,6 +311,14 @@ class PconApiClient {
                 // Try next route
             }
         }
+
+        if (profile.hasCloudRelay) {
+            runCatching {
+                val (code, _) = relayRequest(profile, "DELETE", path, ByteArray(0))
+                if (code in 200..299 || code == 404) return@withContext true
+            }
+        }
+
         false
     }
 
@@ -328,20 +432,102 @@ class PconApiClient {
         }
     }
 
+    private fun isPrivateLanHost(host: String): Boolean {
+        val h = host.trim().lowercase(Locale.US)
+        if (h.endsWith(".local")) return true
+        val parts = h.split(".")
+        if (parts.size != 4) return false
+        val a = parts[0].toIntOrNull() ?: return false
+        val b = parts[1].toIntOrNull() ?: return false
+        return a == 10 ||
+            (a == 192 && b == 168) ||
+            (a == 172 && b in 16..31) ||
+            (a == 169 && b == 254)
+    }
+
     private fun buildCandidateRoutes(
         profile: PcProfile,
-        discoveredLanIp: String?
+        discoveredLanIp: String?,
+        onWifi: Boolean
     ): List<Triple<ConnectionRoute, String, Long>> = buildList {
+        val hasWanFallback = profile.wanHost.isNotBlank() || profile.hasCloudRelay
         val lanCandidates = listOfNotNull(
             discoveredLanIp?.takeIf { it.isNotBlank() },
             profile.lanHost.takeIf { it.isNotBlank() }
         ).distinct()
 
         for (lan in lanCandidates) {
-            add(Triple(ConnectionRoute.LAN, lan, 1200L))
+            // On cellular 4G/5G, skip unreachable RFC1918 LAN IPs when WAN/Relay is configured
+            // so commands & status checks succeed immediately without a 1.2s LAN timeout stall.
+            if (onWifi || !hasWanFallback || !isPrivateLanHost(lan)) {
+                add(Triple(ConnectionRoute.LAN, lan, 1200L))
+            }
         }
         if (profile.wanHost.isNotBlank() && profile.wanHost !in lanCandidates) {
             add(Triple(ConnectionRoute.WAN, profile.wanHost.trim(), 3500L))
+        }
+    }
+
+    private fun relayRequest(
+        profile: PcProfile,
+        method: String,
+        path: String,
+        bodyBytes: ByteArray
+    ): Pair<Int, String> {
+        val baseUrl = profile.relayUrl.trim().trimEnd('/')
+        val roomId = profile.relayRoomId.trim()
+        val clientToken = profile.relayClientToken.trim()
+        val e2eeKey = profile.relayE2eeKeyB64.trim()
+
+        val ts = System.currentTimeMillis() / 1000L
+        val nonce = UUID.randomUUID().toString()
+        val reqId = UUID.randomUUID().toString()
+        val sig = PconCrypto.signRequest(profile.keyAlias, method, path, ts, nonce, bodyBytes)
+
+        val inner = RelayInnerRequest(
+            method = method.uppercase(Locale.US),
+            path = path,
+            timestamp = ts,
+            nonce = nonce,
+            signature = sig,
+            body = String(bodyBytes, Charsets.UTF_8)
+        )
+        val innerBytes = json.encodeToString(inner).toByteArray(Charsets.UTF_8)
+        val reqEnvelope = PconCrypto.encryptRelayEnvelope(
+            e2eeKeyB64 = e2eeKey,
+            direction = "req",
+            roomId = roomId,
+            reqId = reqId,
+            deviceId = profile.deviceId,
+            plaintext = innerBytes
+        )
+        val envelopeJson = json.encodeToString(reqEnvelope)
+
+        val request = Request.Builder()
+            .url("$baseUrl/v1/room/$roomId/rpc")
+            .post(envelopeJson.toRequestBody(jsonMediaType))
+            .header("X-Pcon-Relay-Token", clientToken)
+            .build()
+
+        relayHttpClient.newCall(request).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                val apiErr = runCatching { json.decodeFromString<ErrorResponse>(raw) }.getOrNull()
+                throw IOException(apiErr?.error ?: "Cloud relay failed (HTTP ${resp.code})")
+            }
+
+            val respEnvelope = json.decodeFromString<RelayEnvelope>(raw)
+            if (respEnvelope.reqId != reqId || respEnvelope.deviceId != profile.deviceId) {
+                throw IOException("Cloud relay envelope mismatch")
+            }
+            val respPlain = PconCrypto.decryptRelayEnvelope(
+                e2eeKeyB64 = e2eeKey,
+                direction = "res",
+                roomId = roomId,
+                envelope = respEnvelope
+            )
+            val innerResp = json.decodeFromString<RelayInnerResponse>(String(respPlain, Charsets.UTF_8))
+            return innerResp.status to innerResp.body
         }
     }
 

@@ -2,6 +2,7 @@ mod config;
 mod mdns;
 mod netinfo;
 mod power;
+mod relay;
 mod security;
 mod server;
 mod service;
@@ -10,14 +11,15 @@ mod telemetry;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use config::{
-    load_or_create_config, load_or_generate_tls, read_local_admin_token, resolve_data_dir,
-    write_local_admin_token,
+    RelayAgentConfig, load_or_create_config, load_or_generate_tls, read_local_admin_token,
+    resolve_data_dir, save_config, write_local_admin_token,
 };
 use mdns::MdnsAdvertiser;
 use netinfo::detect_network_info;
 use pcon_protocol::{
     DEFAULT_AGENT_PORT, DeviceListResponse, HEADER_LOCAL_ADMIN, LocalPairingStatusResponse,
-    LocalStartPairingResponse, PairingQrPayload, parse_mac, send_magic_packet,
+    LocalStartPairingResponse, PairingQrPayload, derive_relay_token, parse_mac, random_hex_token,
+    send_magic_packet,
 };
 use power::PowerScheduler;
 use qrcode::QrCode;
@@ -76,12 +78,24 @@ enum Commands {
         #[command(subcommand)]
         action: DeviceCommands,
     },
+    /// Configure the zero-trust E2EE Cloudflare Workers WAN relay
+    Relay {
+        #[command(subcommand)]
+        action: RelayCommands,
+    },
     /// Show detected LAN/WAN network info, MAC address, and TLS cert fingerprint
     Info,
-    /// Install and start PCON as a Windows Service (requires Administrator)
+    /// Install and start PCON as a Windows Service using an ACL-locked binary in %ProgramData%\PCON (requires Administrator)
     Install {
         #[arg(long, default_value_t = DEFAULT_AGENT_PORT)]
         port: u16,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Upgrade the installed PCON Windows Service binary in-place inside %ProgramData%\PCON (requires Administrator)
+    UpdateService {
+        #[arg(long)]
+        port: Option<u16>,
         #[arg(long)]
         dry_run: bool,
     },
@@ -110,6 +124,29 @@ enum DeviceCommands {
         #[arg(long)]
         port: Option<u16>,
     },
+}
+
+#[derive(Subcommand)]
+enum RelayCommands {
+    /// Connect this PC to your personal Cloudflare Workers zero-trust relay
+    Setup {
+        /// Base HTTPS URL of your deployed Cloudflare Worker (e.g. https://pcon-relay.name.workers.dev)
+        #[arg(long)]
+        url: String,
+        /// The PCON_RELAY_SECRET uploaded to Cloudflare via `npx wrangler secret put PCON_RELAY_SECRET`
+        #[arg(long)]
+        secret: String,
+        /// Optional 32-hex-char room ID (auto-generated or preserved from existing config if omitted)
+        #[arg(long)]
+        room_id: Option<String>,
+        /// Skip the live `/health` check against the relay URL
+        #[arg(long)]
+        skip_check: bool,
+    },
+    /// Show current cloud relay configuration and probe `/health`
+    Status,
+    /// Disable outbound cloud relay connection
+    Disable,
 }
 
 fn init_tracing() {
@@ -231,6 +268,19 @@ pub async fn run_agent_server(
         h
     });
 
+    let (relay_stop_tx, relay_stop_rx) = tokio::sync::watch::channel(false);
+    let relay_task = cfg
+        .relay
+        .clone()
+        .filter(|r| r.is_active())
+        .map(|relay_cfg| {
+            tokio::spawn(relay::run_relay_loop(
+                Arc::clone(&state),
+                relay_cfg,
+                relay_stop_rx,
+            ))
+        });
+
     info!(
         pc_name = %cfg.pc_name,
         lan_ip = %net.lan_ip,
@@ -238,12 +288,20 @@ pub async fn run_agent_server(
         mac = %net.mac,
         port = cfg.port,
         dry_run,
+        relay_enabled = relay_task.is_some(),
         data_dir = %data_dir.display(),
         "starting PCON agent"
     );
 
     let bind_addr = SocketAddr::from(([0, 0, 0, 0], cfg.port));
-    run_https_server(state, tls.cert_path, tls.key_path, bind_addr, handle).await
+    let server_res = run_https_server(state, tls.cert_path, tls.key_path, bind_addr, handle).await;
+
+    let _ = relay_stop_tx.send(true);
+    if let Some(task) = relay_task {
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    server_res
 }
 
 fn local_https_client() -> Result<reqwest::Client> {
@@ -393,12 +451,180 @@ fn cli_info(data_dir_override: Option<PathBuf>) -> Result<()> {
         "  Tailscale   : {}",
         net.wan_host.as_deref().unwrap_or("Not detected")
     );
+    match cfg.relay.as_ref() {
+        Some(r) if r.is_active() => {
+            println!("  Cloud Relay : Enabled ({} | room={}...)", r.url, &r.room_id[..r.room_id.len().min(8)]);
+        }
+        Some(r) => {
+            println!("  Cloud Relay : Disabled ({})", r.url);
+        }
+        None => {
+            println!("  Cloud Relay : Not configured");
+        }
+    }
     println!("  TLS Cert FP : {}", tls.fingerprint_sha256);
     println!(
         "  Power Caps  : sleep={}, hibernate={}, uefi_restart={}",
         caps.sleep, caps.hibernate, caps.uefi_restart
     );
     Ok(())
+}
+
+async fn cli_relay_setup(
+    data_dir_override: Option<PathBuf>,
+    url: String,
+    secret: String,
+    room_id_override: Option<String>,
+    skip_check: bool,
+) -> Result<()> {
+    let clean_url = url.trim().trim_end_matches('/').to_string();
+    if !(clean_url.starts_with("https://") || clean_url.starts_with("http://")) {
+        bail!("--url must start with https:// (e.g. https://pcon-relay.yourname.workers.dev)");
+    }
+    let clean_secret = secret.trim();
+    if clean_secret.len() < 32 {
+        bail!("--secret must be at least 32 characters (use a 64-hex-char 256-bit secret)");
+    }
+
+    let data_dir = resolve_data_dir(data_dir_override.as_deref());
+    let mut cfg = load_or_create_config(&data_dir, None)?;
+
+    let room_id = match room_id_override {
+        Some(explicit) => {
+            let trimmed = explicit.trim().to_ascii_lowercase();
+            if trimmed.len() < 16 || trimmed.len() > 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+                bail!("--room-id must be 16-64 lowercase hex characters");
+            }
+            trimmed
+        }
+        None => cfg
+            .relay
+            .as_ref()
+            .map(|r| r.room_id.clone())
+            .filter(|id| id.len() >= 16)
+            .unwrap_or_else(|| random_hex_token(16)),
+    };
+
+    if !skip_check {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(6))
+            .build()?;
+        let health_url = format!("{clean_url}/health");
+        match client.get(&health_url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    let configured = val
+                        .get("configured")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if configured {
+                        println!("Verified relay health: OK ({health_url})");
+                    } else {
+                        println!("Warning: relay is reachable at {health_url}, but PCON_RELAY_SECRET is not set on Cloudflare yet.");
+                        println!("  Run inside cloud-relay\\: npx wrangler secret put PCON_RELAY_SECRET");
+                    }
+                }
+            }
+            Ok(resp) => {
+                println!(
+                    "Warning: {health_url} returned HTTP {} — saving config anyway.",
+                    resp.status()
+                );
+            }
+            Err(err) => {
+                println!("Warning: could not reach {health_url} ({err}) — saving config anyway.");
+            }
+        }
+    }
+
+    let agent_token = derive_relay_token(clean_secret, "agent", &room_id);
+    let client_token = derive_relay_token(clean_secret, "client", &room_id);
+
+    let relay_cfg = RelayAgentConfig {
+        enabled: true,
+        url: clean_url.clone(),
+        room_id: room_id.clone(),
+        agent_token,
+        client_token,
+    };
+    let hash = relay_cfg.config_hash();
+    cfg.relay = Some(relay_cfg);
+    save_config(&data_dir, &cfg)?;
+
+    println!("\nSaved zero-trust Cloud Relay configuration to {}", data_dir.join("config.json").display());
+    println!("  Relay URL   : {clean_url}");
+    println!("  Room ID     : {room_id}");
+    println!("  Config Hash : {hash}");
+    println!("\nNext steps:");
+    println!("  1. Restart the Windows service (Admin PowerShell): Restart-Service PCONAgent");
+    println!("  2. Open PCON once on home Wi-Fi — it will auto-sync your relay config & E2EE key over LAN!");
+    Ok(())
+}
+
+async fn cli_relay_status(data_dir_override: Option<PathBuf>) -> Result<()> {
+    let data_dir = resolve_data_dir(data_dir_override.as_deref());
+    let cfg = load_or_create_config(&data_dir, None)?;
+    match cfg.relay {
+        None => {
+            println!("Cloud Relay is not configured in {}", data_dir.join("config.json").display());
+            println!("Run: pcon-agent relay setup --url https://<your-worker>.workers.dev --secret <secret>");
+        }
+        Some(r) => {
+            println!("Cloud Relay Status");
+            println!("  Data Dir    : {}", data_dir.display());
+            println!("  Enabled     : {}", r.is_active());
+            println!("  Relay URL   : {}", r.url);
+            println!("  Room ID     : {}", r.room_id);
+            println!("  Config Hash : {}", r.config_hash());
+            if r.is_active() {
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(6))
+                    .build()?;
+                let health_url = format!("{}/health", r.url.trim_end_matches('/'));
+                match client.get(&health_url).send().await {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let body = resp.text().await.unwrap_or_default();
+                        println!("  Health Probe: HTTP {status} {body}");
+                    }
+                    Err(err) => println!("  Health Probe: FAILED ({err})"),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cli_relay_disable(data_dir_override: Option<PathBuf>) -> Result<()> {
+    let data_dir = resolve_data_dir(data_dir_override.as_deref());
+    let mut cfg = load_or_create_config(&data_dir, None)?;
+    if let Some(r) = cfg.relay.as_mut() {
+        r.enabled = false;
+        save_config(&data_dir, &cfg)?;
+        println!("Disabled Cloud Relay in {}. Restart PCONAgent to disconnect.", data_dir.join("config.json").display());
+    } else {
+        println!("Cloud Relay was not configured.");
+    }
+    Ok(())
+}
+
+/// Low-footprint Tokio runtime for the background service (2 worker threads instead of 1 per CPU core).
+pub fn build_service_runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(4)
+        .thread_name("pcon-worker")
+        .enable_all()
+        .build()
+        .context("failed to build PCON service Tokio runtime")
+}
+
+/// Minimal single-threaded Tokio runtime for short-lived CLI commands (`pair`, `devices`, `relay`).
+fn build_cli_runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to build PCON CLI Tokio runtime")
 }
 
 fn main() -> Result<()> {
@@ -453,6 +679,17 @@ fn main() -> Result<()> {
                 bail!("install is only supported on Windows")
             }
         }
+        Commands::UpdateService { port, dry_run } => {
+            #[cfg(windows)]
+            {
+                service::win_service::update_service(port, dry_run)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (port, dry_run);
+                bail!("update-service is only supported on Windows")
+            }
+        }
         Commands::Uninstall => {
             #[cfg(windows)]
             {
@@ -485,7 +722,7 @@ fn main() -> Result<()> {
             pair_on_start,
             no_mdns,
         } => {
-            let rt = tokio::runtime::Runtime::new()?;
+            let rt = build_service_runtime()?;
             rt.block_on(run_agent_server(
                 cli.data_dir,
                 port,
@@ -496,16 +733,35 @@ fn main() -> Result<()> {
             ))
         }
         Commands::Pair { port } => {
-            let rt = tokio::runtime::Runtime::new()?;
+            let rt = build_cli_runtime()?;
             rt.block_on(cli_pair(cli.data_dir, port))
         }
         Commands::Devices { action } => {
-            let rt = tokio::runtime::Runtime::new()?;
+            let rt = build_cli_runtime()?;
             match action {
                 DeviceCommands::List { port } => rt.block_on(cli_devices_list(cli.data_dir, port)),
                 DeviceCommands::Revoke { device_id, port } => {
                     rt.block_on(cli_devices_revoke(cli.data_dir, port, device_id))
                 }
+            }
+        }
+        Commands::Relay { action } => {
+            let rt = build_cli_runtime()?;
+            match action {
+                RelayCommands::Setup {
+                    url,
+                    secret,
+                    room_id,
+                    skip_check,
+                } => rt.block_on(cli_relay_setup(
+                    cli.data_dir,
+                    url,
+                    secret,
+                    room_id,
+                    skip_check,
+                )),
+                RelayCommands::Status => rt.block_on(cli_relay_status(cli.data_dir)),
+                RelayCommands::Disable => cli_relay_disable(cli.data_dir),
             }
         }
     }

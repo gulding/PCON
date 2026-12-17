@@ -20,10 +20,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -32,11 +35,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.pcon.app.model.PcProfile
 import com.pcon.app.model.WanWakeMode
+import com.pcon.app.ui.theme.BorderSubtleDark
+import com.pcon.app.ui.theme.CyanAccent
+import com.pcon.app.ui.theme.EmeraldAccent
 import com.pcon.app.ui.theme.RedAccent
+import com.pcon.app.ui.theme.SurfaceVariantDark
+import com.pcon.app.ui.theme.TextSecondaryDark
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -44,6 +53,7 @@ fun PcSettingsSheet(
     profile: PcProfile,
     onDismiss: () -> Unit,
     onSave: (PcProfile) -> Unit,
+    onSyncRelay: () -> Unit,
     onDelete: (String) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -60,6 +70,11 @@ fun PcSettingsSheet(
     var wanRelayFp by remember(profile) { mutableStateOf(profile.wanRelayCertFingerprint) }
     var requireBiometrics by remember(profile) { mutableStateOf(profile.requireBiometrics) }
     var hideNetworkInfo by remember(profile) { mutableStateOf(profile.hideNetworkInfo) }
+    var relayUrl by remember(profile) { mutableStateOf(profile.relayUrl) }
+    var relayRoomId by remember(profile) { mutableStateOf(profile.relayRoomId) }
+    var relayClientToken by remember(profile) { mutableStateOf(profile.relayClientToken) }
+    var relayE2eeKeyB64 by remember(profile) { mutableStateOf(profile.relayE2eeKeyB64) }
+    var relayConfigHash by remember(profile) { mutableStateOf(profile.relayConfigHash) }
     var showUnpairConfirm by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
@@ -109,11 +124,94 @@ fun PcSettingsSheet(
             OutlinedTextField(
                 value = wanHost,
                 onValueChange = { wanHost = it },
-                label = { Text("WAN / Tailscale IP (for Shutdown/Sleep away from home)") },
+                label = { Text("Direct WAN / Tailscale IP (optional)") },
                 placeholder = { Text("e.g. 100.88.12.5") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
+
+            // Zero-Trust E2EE Cloud Relay card (auto-synced over LAN)
+            val relayActive = relayUrl.isNotBlank() &&
+                relayRoomId.isNotBlank() &&
+                relayClientToken.isNotBlank() &&
+                relayE2eeKeyB64.isNotBlank()
+
+            Surface(
+                color = SurfaceVariantDark,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(
+                    1.dp,
+                    if (relayActive) CyanAccent.copy(alpha = 0.45f) else BorderSubtleDark
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Zero-Trust Cloud Relay (4G/5G)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = if (relayActive) "E2EE Active" else "Not Synced",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (relayActive) EmeraldAccent else TextSecondaryDark
+                        )
+                    }
+
+                    if (relayActive) {
+                        Text(
+                            text = if (hideNetworkInfo) {
+                                "Relay URL hidden · Room ${relayRoomId.take(8)}… · AES-256-GCM + ECDSA"
+                            } else {
+                                "$relayUrl\nRoom: ${relayRoomId.take(12)}… · AES-256-GCM + ECDSA"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = TextSecondaryDark
+                        )
+                    } else {
+                        Text(
+                            text = "Zero open router ports, zero VPN apps. Run `pcon-agent relay setup` on your PC, then sync while on home Wi-Fi.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondaryDark
+                        )
+                    }
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        OutlinedButton(
+                            onClick = onSyncRelay,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Sync from PC (LAN)")
+                        }
+                        if (relayActive) {
+                            TextButton(
+                                onClick = {
+                                    relayUrl = ""
+                                    relayRoomId = ""
+                                    relayClientToken = ""
+                                    relayE2eeKeyB64 = ""
+                                    relayConfigHash = ""
+                                }
+                            ) {
+                                Text("Clear", color = RedAccent)
+                            }
+                        }
+                    }
+                }
+            }
 
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
@@ -256,7 +354,12 @@ fun PcSettingsSheet(
                         wanWolPort = wanWolPortText.toIntOrNull()?.coerceIn(1, 65535) ?: 9,
                         wanRelayCertFingerprint = wanRelayFp.trim().lowercase(),
                         requireBiometrics = requireBiometrics,
-                        hideNetworkInfo = hideNetworkInfo
+                        hideNetworkInfo = hideNetworkInfo,
+                        relayUrl = relayUrl.trim().trimEnd('/'),
+                        relayRoomId = relayRoomId.trim(),
+                        relayClientToken = relayClientToken.trim(),
+                        relayE2eeKeyB64 = relayE2eeKeyB64.trim(),
+                        relayConfigHash = relayConfigHash.trim()
                     )
                     onSave(updated)
                 },

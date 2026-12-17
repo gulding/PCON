@@ -7,7 +7,7 @@ PCON connects an Android app (`com.pcon.app`) to a Windows background service (`
 - **Transport:** HTTPS (TLS 1.3 via `rustls`) on default TCP port `51820`.
 - **Certificate Pinning:** On first run, `pcon-agent` generates a self-signed ECDSA P-256 leaf X.509 certificate. Its SHA-256 DER fingerprint (64 lowercase hex chars) is embedded in the pairing QR code and pinned by the Android client.
 - **Discovery (LAN):** mDNS service `_pcon._tcp.local.` advertising `version=1`, `mac`, and `name`.
-- **WAN Routing:** Zero open ports via **Tailscale** (`100.x.y.z` / MagicDNS) for controlling the PC when online, plus built-in **Wake-on-WAN (DDNS + UDP)** and optional **`pcon-wol-relay`** for waking when offline.
+- **WAN Routing:** Built-in **Zero-Trust E2EE Cloudflare Workers Relay** (`cloud-relay/`, zero open ports, zero extra VPN apps), optional **Tailscale** (`100.x.y.z` / MagicDNS), plus built-in **Wake-on-WAN (DDNS + UDP)** and optional **`pcon-wol-relay`** for waking when offline.
 
 ---
 
@@ -145,6 +145,25 @@ Allowed `action` enum values:
 
 ### `GET /api/v1/devices` & `DELETE /api/v1/devices/{device_id}` (Authenticated or Local Admin)
 Manage and revoke paired phones.
+
+### `GET /api/v1/relay-config` (Authenticated, Direct LAN Only)
+Syncs the PC's zero-trust Cloud Relay routing parameters and this device's unique 256-bit AES-GCM E2EE key over pinned LAN TLS 1.3. Explicitly forbidden (`403`) over the Cloud Relay itself.
+```json
+{
+  "enabled": true,
+  "relay_url": "https://pcon-relay.example.workers.dev",
+  "room_id": "0123456789abcdef0123456789abcdef",
+  "client_token": "64-hex-char-hmac-sha256-client-token",
+  "e2ee_key_b64": "base64-32-byte-per-device-aes-256-gcm-key",
+  "config_hash": "16-hex-char-sync-fingerprint"
+}
+```
+
+### Zero-Trust E2EE Cloud Relay (`cloud-relay/`)
+- **Edge Auth:** `X-Pcon-Relay-Token` verified at the Cloudflare Worker edge via constant-time `HMAC-SHA256(PCON_RELAY_SECRET, "{role}:{room_id}")` (`role` is `"agent"` for `GET /v1/room/:roomId/agent` WebSocket and `"client"` for `POST /v1/room/:roomId/rpc`). Unauthorized traffic is rejected (`401`) before waking the Durable Object.
+- **Hibernation Keepalive:** `PconRoom` uses SQLite-backed Durable Objects with WebSocket Hibernation and `setWebSocketAutoResponse("ping", "pong")` so idle connections accrue zero compute duration.
+- **End-to-End Encryption:** Outer JSON envelope (`v`, `req_id`, `device_id`, `nonce_b64`, `ct_b64`) carries AES-256-GCM ciphertext authenticated with AAD `pcon-relay-v1|{req|res}|{room_id}|{req_id}|{device_id}`.
+- **Inner Auth & Allowlist:** Inside the encrypted envelope, every RPC still carries the hardware-backed ECDSA P-256 signature and 30s timestamp + single-use nonce verified by `pcon-agent`. Only `GET /api/v1/status`, `POST /api/v1/power`, `GET /api/v1/devices`, and `DELETE /api/v1/devices/{id}` are permitted over the relay.
 
 ### `POST /api/v1/wake` (`pcon-wol-relay` Only, Authenticated)
 ```json

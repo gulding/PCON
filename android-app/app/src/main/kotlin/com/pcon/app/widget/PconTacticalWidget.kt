@@ -119,7 +119,12 @@ class PconTacticalWidget : AppWidgetProvider() {
         action: PowerAction,
         delaySeconds: Long
     ) {
-        val res = sharedApiClient.sendPowerAction(pc, action, delaySeconds = delaySeconds)
+        val res = sharedApiClient.sendPowerAction(
+            profile = pc,
+            action = action,
+            delaySeconds = delaySeconds,
+            onWifi = shouldTryLan(context)
+        )
         val msg = res.fold(
             onSuccess = { (_, resp) -> resp.detail },
             onFailure = { err -> err.message ?: "PC is offline" }
@@ -135,7 +140,7 @@ class PconTacticalWidget : AppWidgetProvider() {
             renderAll(context, null, ConnectionRoute.OFFLINE, null)
             return
         }
-        val (route, status) = sharedApiClient.fetchStatus(pc)
+        val (route, status) = sharedApiClient.fetchStatus(pc, onWifi = shouldTryLan(context))
         renderAll(context, pc, route, status)
         if (showToast) {
             showToast(context, "${pc.name}: ${route.label}")
@@ -256,9 +261,9 @@ class PconTacticalWidget : AppWidgetProvider() {
                     rv.setInt(R.id.widget_status_pill, "setBackgroundResource", R.drawable.bg_widget_pill_timer)
                 }
 
-                route == ConnectionRoute.WAN -> {
+                route == ConnectionRoute.WAN || route == ConnectionRoute.RELAY -> {
                     rv.setImageViewResource(R.id.widget_status_dot, R.drawable.dot_widget_wan)
-                    rv.setTextViewText(R.id.widget_status_pill, "Online · WAN")
+                    rv.setTextViewText(R.id.widget_status_pill, route.label)
                     rv.setTextColor(R.id.widget_status_pill, Color.parseColor("#38BDF8"))
                     rv.setInt(R.id.widget_status_pill, "setBackgroundResource", R.drawable.bg_widget_pill_wan)
                 }
@@ -418,6 +423,15 @@ class PconTacticalWidget : AppWidgetProvider() {
             val caps = cm.getNetworkCapabilities(net) ?: return false
             return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        }
+
+        private fun shouldTryLan(context: Context): Boolean {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+            val net = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(net) ?: return false
+            return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
         }
 
         private fun formatCompactTime(totalSeconds: Long): String {

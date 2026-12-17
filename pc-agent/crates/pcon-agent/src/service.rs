@@ -80,7 +80,7 @@ pub mod win_service {
             process_id: None,
         })?;
 
-        let rt = tokio::runtime::Runtime::new()?;
+        let rt = crate::build_service_runtime()?;
         let res = rt.block_on(crate::run_agent_server(
             Some(args.data_dir),
             args.port,
@@ -108,11 +108,48 @@ pub mod win_service {
         res
     }
 
-    pub fn install_service(port: u16, dry_run: bool) -> Result<()> {
-        let exe_path = std::env::current_exe()?;
-        let data_dir = service_data_dir();
-        std::fs::create_dir_all(&data_dir)?;
+    fn harden_data_dir_acls(data_dir: &std::path::Path) {
+        let _ = Command::new("icacls")
+            .args([
+                data_dir.to_string_lossy().as_ref(),
+                "/inheritance:r",
+                "/grant:r",
+                "SYSTEM:(OI)(CI)F",
+                "/grant:r",
+                "Administrators:(OI)(CI)F",
+            ])
+            .output();
+    }
 
+    fn install_locked_service_binary(data_dir: &std::path::Path) -> Result<PathBuf> {
+        std::fs::create_dir_all(data_dir)?;
+        harden_data_dir_acls(data_dir);
+
+        let current_exe = std::env::current_exe()?;
+        let target_exe = data_dir.join("pcon-agent.exe");
+
+        let same_path = current_exe
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&target_exe.to_string_lossy());
+        if !same_path {
+            std::fs::copy(&current_exe, &target_exe).with_context(|| {
+                format!(
+                    "failed to copy {} to locked service path {} (is PCONAgent still running?)",
+                    current_exe.display(),
+                    target_exe.display()
+                )
+            })?;
+            harden_data_dir_acls(data_dir);
+        }
+        Ok(target_exe)
+    }
+
+    fn build_service_info(
+        exe_path: PathBuf,
+        data_dir: &std::path::Path,
+        port: u16,
+        dry_run: bool,
+    ) -> ServiceInfo {
         let mut launch_arguments = vec![
             OsString::from("service"),
             OsString::from("--data-dir"),
@@ -124,13 +161,7 @@ pub mod win_service {
             launch_arguments.push(OsString::from("--dry-run"));
         }
 
-        let manager = ServiceManager::local_computer(
-            None::<&str>,
-            ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
-        )
-        .context("failed to open Windows Service Control Manager (run as Administrator)")?;
-
-        let service_info = ServiceInfo {
+        ServiceInfo {
             name: OsString::from(SERVICE_NAME),
             display_name: OsString::from(SERVICE_DISPLAY_NAME),
             service_type: ServiceType::OWN_PROCESS,
@@ -141,15 +172,10 @@ pub mod win_service {
             dependencies: vec![],
             account_name: None, // LocalSystem (has SE_SHUTDOWN_NAME and runs before login)
             account_password: None,
-        };
+        }
+    }
 
-        let service = manager
-            .create_service(&service_info, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START)
-            .context("failed to create Windows Service (if already installed, run `pcon-agent uninstall` first)")?;
-
-        let _ = service.set_description(SERVICE_DESCRIPTION);
-
-        // Configure automatic restart on unexpected failure (5s -> 15s -> 30s)
+    fn apply_recovery_actions(service: &windows_service::service::Service) {
         let failure_actions = ServiceFailureActions {
             reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86_400)),
             reboot_msg: None,
@@ -171,6 +197,26 @@ pub mod win_service {
         };
         let _ = service.update_failure_actions(failure_actions);
         let _ = service.set_failure_actions_on_non_crash_failures(true);
+    }
+
+    pub fn install_service(port: u16, dry_run: bool) -> Result<()> {
+        let data_dir = service_data_dir();
+        let installed_exe = install_locked_service_binary(&data_dir)?;
+
+        let manager = ServiceManager::local_computer(
+            None::<&str>,
+            ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
+        )
+        .context("failed to open Windows Service Control Manager (run as Administrator)")?;
+
+        let service_info = build_service_info(installed_exe.clone(), &data_dir, port, dry_run);
+
+        let service = manager
+            .create_service(&service_info, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START)
+            .context("failed to create Windows Service (if already installed, run `pcon-agent update-service` or `uninstall` first)")?;
+
+        let _ = service.set_description(SERVICE_DESCRIPTION);
+        apply_recovery_actions(&service);
 
         // Configure Private-network Windows Firewall rule (never exposed on Public Wi-Fi)
         let _ = Command::new("netsh")
@@ -203,22 +249,61 @@ pub mod win_service {
             _ => println!("Note: could not add Windows Firewall rule automatically; allow TCP port {port} on Private networks."),
         }
 
-        // Harden %ProgramData%\PCON directory ACLs to SYSTEM + Administrators only
-        let _ = Command::new("icacls")
-            .args([
-                data_dir.to_string_lossy().as_ref(),
-                "/inheritance:r",
-                "/grant:r",
-                "SYSTEM:(OI)(CI)F",
-                "/grant:r",
-                "Administrators:(OI)(CI)F",
-            ])
-            .output();
+        harden_data_dir_acls(&data_dir);
 
         service.start(&[OsString::new()][..0])?;
         println!(
-            "Installed and started Windows Service '{SERVICE_NAME}' (data dir: {}, port: {port}).",
-            data_dir.display()
+            "Installed and started Windows Service '{SERVICE_NAME}' (locked binary: {}, port: {port}).",
+            installed_exe.display()
+        );
+        Ok(())
+    }
+
+    /// Stops an existing PCONAgent service, copies the current binary into ACL-locked
+    /// `%ProgramData%\PCON\pcon-agent.exe`, updates SCM `binPath`, and restarts cleanly
+    /// while preserving all paired devices, TLS keys, and relay settings.
+    pub fn update_service(port_override: Option<u16>, dry_run: bool) -> Result<()> {
+        let data_dir = service_data_dir();
+        let cfg = crate::config::load_or_create_config(&data_dir, port_override)?;
+
+        let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+            .context("failed to open Windows Service Control Manager (run as Administrator)")?;
+
+        let service = manager
+            .open_service(
+                SERVICE_NAME,
+                ServiceAccess::STOP
+                    | ServiceAccess::QUERY_STATUS
+                    | ServiceAccess::CHANGE_CONFIG
+                    | ServiceAccess::START,
+            )
+            .context("PCONAgent service is not installed (run `pcon-agent install` first)")?;
+
+        let _ = service.stop();
+        for _ in 0..32 {
+            if let Ok(st) = service.query_status()
+                && st.current_state == ServiceState::Stopped
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+
+        let installed_exe = install_locked_service_binary(&data_dir)?;
+        let service_info = build_service_info(installed_exe.clone(), &data_dir, cfg.port, dry_run);
+        service
+            .change_config(&service_info)
+            .context("failed to update PCONAgent Windows Service configuration")?;
+        let _ = service.set_description(SERVICE_DESCRIPTION);
+        apply_recovery_actions(&service);
+
+        service
+            .start(&[OsString::new()][..0])
+            .context("failed to restart PCONAgent service after update")?;
+        println!(
+            "Updated and restarted '{SERVICE_NAME}' using ACL-locked binary: {} (port: {}).",
+            installed_exe.display(),
+            cfg.port
         );
         Ok(())
     }

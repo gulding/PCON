@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
 use p256::ecdsa::VerifyingKey;
 use pcon_protocol::{
-    PairedDeviceInfo, constant_time_eq, now_unix_secs, parse_public_key_spki_b64, random_hex_token,
+    PairedDeviceInfo, constant_time_eq, generate_e2ee_key_b64, now_unix_secs,
+    parse_public_key_spki_b64, random_hex_token,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -23,6 +24,8 @@ pub struct StoredDevice {
     pub public_key_spki_b64: String,
     pub paired_at_unix: i64,
     pub last_seen_unix: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_e2ee_key_b64: Option<String>,
 }
 
 impl StoredDevice {
@@ -86,6 +89,7 @@ impl PairedDeviceStore {
             public_key_spki_b64,
             paired_at_unix: now_unix_secs(),
             last_seen_unix: Some(now_unix_secs()),
+            relay_e2ee_key_b64: Some(generate_e2ee_key_b64()),
         };
 
         let mut map = self.devices.lock().unwrap_or_else(|e| e.into_inner());
@@ -98,6 +102,39 @@ impl PairedDeviceStore {
         let map = self.devices.lock().unwrap_or_else(|e| e.into_inner());
         let (dev, vk) = map.get(device_id)?;
         Some((dev.device_name.clone(), *vk))
+    }
+
+    pub fn get_device_with_e2ee(
+        &self,
+        device_id: &str,
+    ) -> Option<(String, VerifyingKey, Option<String>)> {
+        let map = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+        let (dev, vk) = map.get(device_id)?;
+        Some((
+            dev.device_name.clone(),
+            *vk,
+            dev.relay_e2ee_key_b64.clone(),
+        ))
+    }
+
+    /// Returns this device's per-device AES-256-GCM relay key, lazily generating and persisting one
+    /// for devices paired before v0.4.0 so existing phones never need to re-pair.
+    pub fn get_or_create_e2ee_key(&self, device_id: &str) -> Result<Option<String>> {
+        let mut map = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((dev, _)) = map.get_mut(device_id) else {
+            return Ok(None);
+        };
+        if let Some(existing) = dev
+            .relay_e2ee_key_b64
+            .as_ref()
+            .filter(|k| !k.trim().is_empty())
+        {
+            return Ok(Some(existing.clone()));
+        }
+        let fresh = generate_e2ee_key_b64();
+        dev.relay_e2ee_key_b64 = Some(fresh.clone());
+        self.persist_locked(&map)?;
+        Ok(Some(fresh))
     }
 
     pub fn touch_last_seen(&self, device_id: &str) {
@@ -222,14 +259,14 @@ impl PairingManager {
     }
 }
 
-struct IpRecord {
+struct RateRecord {
     failures: u32,
     window_start: i64,
     banned_until: Option<i64>,
 }
 
 pub struct AuthRateLimiter {
-    entries: Mutex<HashMap<IpAddr, IpRecord>>,
+    entries: Mutex<HashMap<String, RateRecord>>,
 }
 
 impl Default for AuthRateLimiter {
@@ -246,15 +283,27 @@ impl AuthRateLimiter {
     }
 
     pub fn is_banned(&self, ip: IpAddr) -> bool {
+        self.is_banned_key(&ip.to_string())
+    }
+
+    pub fn record_failure(&self, ip: IpAddr) {
+        self.record_failure_key(&ip.to_string());
+    }
+
+    pub fn record_success(&self, ip: IpAddr) {
+        self.record_success_key(&ip.to_string());
+    }
+
+    pub fn is_banned_key(&self, key: &str) -> bool {
         let now = now_unix_secs();
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&ip)
+        map.get(key)
             .and_then(|r| r.banned_until)
             .map(|until| now < until)
             .unwrap_or(false)
     }
 
-    pub fn record_failure(&self, ip: IpAddr) {
+    pub fn record_failure_key(&self, key: &str) {
         let now = now_unix_secs();
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         // Bound table size
@@ -264,7 +313,7 @@ impl AuthRateLimiter {
                     || now - r.window_start <= RATE_LIMIT_WINDOW_SECS
             });
         }
-        let rec = map.entry(ip).or_insert(IpRecord {
+        let rec = map.entry(key.to_string()).or_insert(RateRecord {
             failures: 0,
             window_start: now,
             banned_until: None,
@@ -280,9 +329,9 @@ impl AuthRateLimiter {
         }
     }
 
-    pub fn record_success(&self, ip: IpAddr) {
+    pub fn record_success_key(&self, key: &str) {
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(&ip);
+        map.remove(key);
     }
 }
 

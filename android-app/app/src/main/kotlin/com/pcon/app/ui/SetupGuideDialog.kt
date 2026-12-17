@@ -36,10 +36,11 @@ fun SetupGuideDialog(onDismiss: () -> Unit) {
                         "• Control Panel -> Power Options: Disable 'Turn on fast startup' so WoL works after full Shutdown."
                 )
                 GuideSection(
-                    title = "3. Control Away From Home (WAN — Zero Open Ports)",
-                    body = "• Install Tailscale (free) on both your Windows PC and Android phone.\n" +
-                        "• Open PC Settings in PCON and enter your PC's Tailscale IP (100.x.y.z) — or re-pair while Tailscale is running to auto-fill it.\n" +
-                        "• PCON uses LAN on home Wi-Fi and automatically switches to Tailscale on 4G/5G."
+                    title = "3. Control Away From Home (Zero-Trust Cloud Relay)",
+                    body = "• Zero open router ports and zero extra VPN apps.\n" +
+                        "• Deploy the free Cloudflare Worker in cloud-relay/ (`npx wrangler deploy`) and run `pcon-agent relay setup --url <url> --secret <secret>` on Windows.\n" +
+                        "• Open PCON once on home Wi-Fi to auto-sync your per-device AES-256-GCM key over LAN. On 4G/5G, PCON automatically switches to Online · Relay!\n" +
+                        "• Optional alternative: Tailscale IP (100.x.y.z) is also supported under Direct WAN IP in PC Settings."
                 )
                 GuideSection(
                     title = "4. Turning PC ON Away From Home",

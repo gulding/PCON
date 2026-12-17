@@ -18,3 +18,9 @@
 *.token
 paired_devices.json
 .env
+
+# Cloud Relay (Cloudflare Worker)
+/cloud-relay/node_modules/
+/cloud-relay/.wrangler/
+/cloud-relay/.dev.vars
+/cloud-relay/dist/

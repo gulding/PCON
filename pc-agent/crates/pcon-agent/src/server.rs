@@ -14,7 +14,9 @@ use pcon_protocol::{
     DeviceListResponse, ErrorResponse, HEADER_DEVICE_ID, HEADER_LOCAL_ADMIN, HEADER_NONCE,
     HEADER_SIGNATURE, HEADER_TIMESTAMP, LocalPairingStatusResponse, LocalStartPairingResponse,
     PROTOCOL_VERSION, PairRequest, PairResponse, PairingQrPayload, PingResponse, PowerRequest,
-    PowerResponse, ReplayGuard, StatusResponse, constant_time_eq, verify_request_signature,
+    PowerResponse, RelayClientConfig, RelayEnvelope, RelayInnerRequest, RelayInnerResponse,
+    ReplayGuard, StatusResponse, constant_time_eq, decrypt_relay_envelope, encrypt_relay_envelope,
+    verify_request_signature,
 };
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -47,6 +49,27 @@ impl AppState {
             fp: self.tls_fingerprint.clone(),
             tok: pairing_token,
         }
+    }
+
+    pub fn relay_config_hash(&self) -> Option<String> {
+        self.config
+            .relay
+            .as_ref()
+            .filter(|r| r.is_active())
+            .map(|r| r.config_hash())
+    }
+
+    pub fn relay_client_config_for_device(&self, device_id: &str) -> Option<RelayClientConfig> {
+        let relay = self.config.relay.as_ref().filter(|r| r.is_active())?;
+        let e2ee_key_b64 = self.devices.get_or_create_e2ee_key(device_id).ok()??;
+        Some(RelayClientConfig {
+            enabled: true,
+            relay_url: relay.url.trim().trim_end_matches('/').to_string(),
+            room_id: relay.room_id.trim().to_string(),
+            client_token: relay.client_token.trim().to_string(),
+            e2ee_key_b64,
+            config_hash: relay.config_hash(),
+        })
     }
 }
 
@@ -262,6 +285,7 @@ async fn handle_pair(
         "paired new device successfully"
     );
 
+    let relay_cfg = state.relay_client_config_for_device(&stored.device_id);
     Ok(Json(PairResponse {
         device_id: stored.device_id,
         pc_name: state.config.pc_name.clone(),
@@ -269,7 +293,22 @@ async fn handle_pair(
         broadcast: net.broadcast,
         wan_host: net.wan_host,
         capabilities: detect_capabilities(state.scheduler.dry_run()),
+        relay: relay_cfg,
     }))
+}
+
+async fn build_status_response(state: &AppState) -> StatusResponse {
+    let pending_action = state.scheduler.pending_action().await;
+    StatusResponse {
+        pc_name: state.config.pc_name.clone(),
+        uptime_seconds: system_uptime_seconds(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        dry_run: state.scheduler.dry_run(),
+        capabilities: detect_capabilities(state.scheduler.dry_run()),
+        pending_action,
+        telemetry: state.telemetry.snapshot().await,
+        relay_config_hash: state.relay_config_hash(),
+    }
 }
 
 async fn handle_status(
@@ -280,17 +319,30 @@ async fn handle_status(
     headers: HeaderMap,
 ) -> Result<Json<StatusResponse>, ApiError> {
     let _dev = verify_device_request(&state, addr.ip(), &method, &uri, &headers, &[])?;
-    let pending_action = state.scheduler.pending_action().await;
+    Ok(Json(build_status_response(&state).await))
+}
 
-    Ok(Json(StatusResponse {
-        pc_name: state.config.pc_name.clone(),
-        uptime_seconds: system_uptime_seconds(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        dry_run: state.scheduler.dry_run(),
-        capabilities: detect_capabilities(state.scheduler.dry_run()),
-        pending_action,
-        telemetry: state.telemetry.snapshot(),
-    }))
+/// Direct-LAN-only endpoint that syncs zero-trust cloud relay parameters + per-device E2EE key
+/// over pinned TLS 1.3. Explicitly forbidden over the cloud relay itself.
+async fn handle_relay_config(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    method: Method,
+    uri: OriginalUri,
+    headers: HeaderMap,
+) -> Result<Json<RelayClientConfig>, ApiError> {
+    let dev = verify_device_request(&state, addr.ip(), &method, &uri, &headers, &[])?;
+    let cfg = state
+        .relay_client_config_for_device(&dev.device_id)
+        .unwrap_or(RelayClientConfig {
+            enabled: false,
+            relay_url: String::new(),
+            room_id: String::new(),
+            client_token: String::new(),
+            e2ee_key_b64: String::new(),
+            config_hash: String::new(),
+        });
+    Ok(Json(cfg))
 }
 
 async fn handle_power(
@@ -451,6 +503,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/ping", get(handle_ping))
         .route("/api/v1/pair", post(handle_pair))
         .route("/api/v1/status", get(handle_status))
+        .route("/api/v1/relay-config", get(handle_relay_config))
         .route("/api/v1/power", post(handle_power))
         .route("/api/v1/devices", get(handle_devices_list))
         .route("/api/v1/devices/{device_id}", delete(handle_devices_revoke))
@@ -463,6 +516,238 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(state)
+}
+
+fn relay_error_response(status: StatusCode, code: &str, message: impl Into<String>) -> RelayInnerResponse {
+    let body = serde_json::to_string(&ErrorResponse {
+        error: message.into(),
+        code: code.to_string(),
+    })
+    .unwrap_or_else(|_| r#"{"error":"internal error","code":"internal"}"#.to_string());
+    RelayInnerResponse {
+        status: status.as_u16(),
+        body,
+    }
+}
+
+/// Processes an opaque AES-256-GCM envelope received from the blind Cloudflare Workers relay.
+///
+/// Security invariants:
+/// 1. Rate-limits failures per `device_id` so one revoked phone cannot DoS other phones.
+/// 2. Decrypts with the device's own AES-256-GCM key and bound AAD (`pcon-relay-v1|req|...`).
+///    Envelopes failing decryption or belonging to unknown/revoked devices are silently dropped.
+/// 3. Verifies hardware ECDSA P-256 signature and `ReplayGuard` (30s skew + single-use nonce).
+/// 4. Enforces a strict path allowlist (pairing, relay-config, and local admin are forbidden).
+pub async fn handle_relay_envelope(
+    state: &Arc<AppState>,
+    room_id: &str,
+    envelope: RelayEnvelope,
+) -> Option<RelayEnvelope> {
+    let rate_key = format!("relay:{}", envelope.device_id);
+    if state.rate_limiter.is_banned_key(&rate_key) {
+        warn!(device_id = %envelope.device_id, "dropped relay envelope from rate-limited device");
+        return None;
+    }
+
+    let Some((device_name, verifying_key, Some(e2ee_key))) =
+        state.devices.get_device_with_e2ee(&envelope.device_id)
+    else {
+        state.rate_limiter.record_failure_key(&rate_key);
+        warn!(device_id = %envelope.device_id, "dropped relay envelope: unknown device or missing E2EE key");
+        return None;
+    };
+
+    let plaintext = match decrypt_relay_envelope(&e2ee_key, "req", room_id, &envelope) {
+        Ok(pt) => pt,
+        Err(err) => {
+            state.rate_limiter.record_failure_key(&rate_key);
+            warn!(device_id = %envelope.device_id, %err, "dropped relay envelope: E2EE decryption failed");
+            return None;
+        }
+    };
+
+    let inner: RelayInnerRequest = match serde_json::from_slice(&plaintext) {
+        Ok(req) => req,
+        Err(err) => {
+            state.rate_limiter.record_failure_key(&rate_key);
+            warn!(device_id = %envelope.device_id, %err, "invalid inner JSON in relay envelope");
+            return encrypt_inner_reply(
+                &e2ee_key,
+                room_id,
+                &envelope,
+                relay_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_json",
+                    "Invalid relay inner request JSON",
+                ),
+            );
+        }
+    };
+
+    let method_upper = inner.method.trim().to_ascii_uppercase();
+    let path = inner.path.trim();
+
+    if let Err(err) = verify_request_signature(
+        &verifying_key,
+        &method_upper,
+        path,
+        inner.timestamp,
+        &inner.nonce,
+        inner.body.as_bytes(),
+        &inner.signature,
+    ) {
+        state.rate_limiter.record_failure_key(&rate_key);
+        warn!(device_id = %envelope.device_id, %err, "relay auth failed: invalid ECDSA signature");
+        return encrypt_inner_reply(
+            &e2ee_key,
+            room_id,
+            &envelope,
+            relay_error_response(
+                StatusCode::UNAUTHORIZED,
+                "invalid_signature",
+                "Request signature verification failed",
+            ),
+        );
+    }
+
+    if let Err(err) = state
+        .replay_guard
+        .check_and_record(inner.timestamp, &inner.nonce)
+    {
+        state.rate_limiter.record_failure_key(&rate_key);
+        warn!(device_id = %envelope.device_id, %err, "relay auth failed: replay/skew check");
+        return encrypt_inner_reply(
+            &e2ee_key,
+            room_id,
+            &envelope,
+            relay_error_response(StatusCode::UNAUTHORIZED, "replay_detected", err.to_string()),
+        );
+    }
+
+    state.rate_limiter.record_success_key(&rate_key);
+    state.devices.touch_last_seen(&envelope.device_id);
+
+    let reply = match (method_upper.as_str(), path) {
+        ("GET", "/api/v1/status") => {
+            let status = build_status_response(state).await;
+            match serde_json::to_string(&status) {
+                Ok(body) => RelayInnerResponse { status: 200, body },
+                Err(e) => relay_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "serialize_failed",
+                    e.to_string(),
+                ),
+            }
+        }
+        ("POST", "/api/v1/power") => match serde_json::from_str::<PowerRequest>(&inner.body) {
+            Ok(req) => {
+                info!(
+                    via = "cloud_relay",
+                    device_id = %envelope.device_id,
+                    %device_name,
+                    action = req.action.as_str(),
+                    delay_seconds = req.delay_seconds,
+                    "authorized power action requested over cloud relay"
+                );
+                match state
+                    .scheduler
+                    .trigger(req.action, req.delay_seconds, req.message, device_name)
+                    .await
+                {
+                    Ok((scheduled, detail)) => {
+                        let resp = PowerResponse {
+                            ok: true,
+                            action: req.action,
+                            scheduled,
+                            delay_seconds: req.delay_seconds,
+                            dry_run: state.scheduler.dry_run(),
+                            detail,
+                        };
+                        RelayInnerResponse {
+                            status: 200,
+                            body: serde_json::to_string(&resp).unwrap_or_default(),
+                        }
+                    }
+                    Err(e) => relay_error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "power_action_failed",
+                        e.to_string(),
+                    ),
+                }
+            }
+            Err(e) => relay_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                format!("Invalid power request payload: {e}"),
+            ),
+        },
+        ("GET", "/api/v1/devices") => {
+            let resp = DeviceListResponse {
+                devices: state.devices.list(),
+            };
+            RelayInnerResponse {
+                status: 200,
+                body: serde_json::to_string(&resp).unwrap_or_default(),
+            }
+        }
+        ("DELETE", p) if p.starts_with("/api/v1/devices/") => {
+            let target_id = &p["/api/v1/devices/".len()..];
+            if target_id.is_empty() || target_id.contains('/') {
+                relay_error_response(StatusCode::BAD_REQUEST, "invalid_device_id", "Invalid device ID")
+            } else {
+                match state.devices.revoke(target_id) {
+                    Ok(true) => {
+                        info!(via = "cloud_relay", by = %device_name, revoked = %target_id, "device revoked via cloud relay");
+                        RelayInnerResponse {
+                            status: 204,
+                            body: String::new(),
+                        }
+                    }
+                    Ok(false) => {
+                        relay_error_response(StatusCode::NOT_FOUND, "not_found", "Device ID not found")
+                    }
+                    Err(e) => relay_error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "revoke_failed",
+                        e.to_string(),
+                    ),
+                }
+            }
+        }
+        _ => {
+            warn!(
+                device_id = %envelope.device_id,
+                method = %method_upper,
+                %path,
+                "blocked disallowed endpoint over cloud relay"
+            );
+            relay_error_response(
+                StatusCode::FORBIDDEN,
+                "relay_path_forbidden",
+                "Endpoint is restricted to direct LAN access",
+            )
+        }
+    };
+
+    encrypt_inner_reply(&e2ee_key, room_id, &envelope, reply)
+}
+
+fn encrypt_inner_reply(
+    e2ee_key_b64: &str,
+    room_id: &str,
+    req_envelope: &RelayEnvelope,
+    inner_resp: RelayInnerResponse,
+) -> Option<RelayEnvelope> {
+    let bytes = serde_json::to_vec(&inner_resp).ok()?;
+    encrypt_relay_envelope(
+        e2ee_key_b64,
+        "res",
+        room_id,
+        &req_envelope.req_id,
+        &req_envelope.device_id,
+        &bytes,
+    )
+    .ok()
 }
 
 pub async fn run_https_server(
@@ -723,6 +1008,162 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cancel_resp.status(), StatusCode::OK);
+
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn e2ee_cloud_relay_rpc_flow_and_security_boundaries() {
+        let (addr, state, handle, tmp_dir) = spawn_test_server().await;
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .unwrap();
+
+        let room_id = "0123456789abcdef0123456789abcdef";
+
+        // Pair a device over direct LAN first
+        let sk = SigningKey::random(&mut rand::rngs::OsRng);
+        let vk = VerifyingKey::from(&sk);
+        let spki = encode_public_key_spki_b64(&vk).unwrap();
+
+        let start_pair: LocalStartPairingResponse = client
+            .post(format!("https://{addr}/api/v1/local/pair/start"))
+            .header(HEADER_LOCAL_ADMIN, &state.local_admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let pair_resp: PairResponse = client
+            .post(format!("https://{addr}/api/v1/pair"))
+            .json(&PairRequest {
+                pairing_token: start_pair.qr_payload.tok,
+                device_name: "Relay Test Phone".to_string(),
+                public_key_spki_b64: spki,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // Direct LAN /api/v1/relay-config works and reports disabled when unconfigured
+        let ts0 = now_unix_secs();
+        let nonce0 = uuid::Uuid::new_v4().to_string();
+        let sig0 = sign_request(&sk, "GET", "/api/v1/relay-config", ts0, &nonce0, &[]);
+        let relay_cfg: RelayClientConfig = client
+            .get(format!("https://{addr}/api/v1/relay-config"))
+            .header(HEADER_DEVICE_ID, &pair_resp.device_id)
+            .header(HEADER_TIMESTAMP, ts0.to_string())
+            .header(HEADER_NONCE, &nonce0)
+            .header(HEADER_SIGNATURE, &sig0)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!relay_cfg.enabled);
+
+        let e2ee_key = state
+            .devices
+            .get_or_create_e2ee_key(&pair_resp.device_id)
+            .unwrap()
+            .unwrap();
+
+        // 1. E2EE GET /api/v1/status succeeds and decrypts cleanly
+        let ts1 = now_unix_secs();
+        let nonce1 = uuid::Uuid::new_v4().to_string();
+        let sig1 = sign_request(&sk, "GET", "/api/v1/status", ts1, &nonce1, &[]);
+        let inner_req = RelayInnerRequest {
+            method: "GET".to_string(),
+            path: "/api/v1/status".to_string(),
+            timestamp: ts1,
+            nonce: nonce1.clone(),
+            signature: sig1.clone(),
+            body: String::new(),
+        };
+        let env1 = encrypt_relay_envelope(
+            &e2ee_key,
+            "req",
+            room_id,
+            "req-status-1",
+            &pair_resp.device_id,
+            &serde_json::to_vec(&inner_req).unwrap(),
+        )
+        .unwrap();
+
+        let resp_env = handle_relay_envelope(&state, room_id, env1)
+            .await
+            .expect("valid E2EE status request must return encrypted response");
+        let resp_plain = decrypt_relay_envelope(&e2ee_key, "res", room_id, &resp_env).unwrap();
+        let inner_resp: RelayInnerResponse = serde_json::from_slice(&resp_plain).unwrap();
+        assert_eq!(inner_resp.status, 200);
+        let parsed_status: StatusResponse = serde_json::from_str(&inner_resp.body).unwrap();
+        assert_eq!(parsed_status.pc_name, "TEST-RIG");
+
+        // 2. Replaying the same inner nonce with a fresh outer IV MUST be rejected (401)
+        let replay_env = encrypt_relay_envelope(
+            &e2ee_key,
+            "req",
+            room_id,
+            "req-status-replay",
+            &pair_resp.device_id,
+            &serde_json::to_vec(&inner_req).unwrap(),
+        )
+        .unwrap();
+        let replay_resp_env = handle_relay_envelope(&state, room_id, replay_env)
+            .await
+            .expect("replay check returns encrypted 401");
+        let replay_plain =
+            decrypt_relay_envelope(&e2ee_key, "res", room_id, &replay_resp_env).unwrap();
+        let replay_inner: RelayInnerResponse = serde_json::from_slice(&replay_plain).unwrap();
+        assert_eq!(replay_inner.status, 401);
+
+        // 3. Disallowed endpoint (/api/v1/relay-config) over relay MUST be forbidden (403)
+        let ts2 = now_unix_secs();
+        let nonce2 = uuid::Uuid::new_v4().to_string();
+        let sig2 = sign_request(&sk, "GET", "/api/v1/relay-config", ts2, &nonce2, &[]);
+        let blocked_req = RelayInnerRequest {
+            method: "GET".to_string(),
+            path: "/api/v1/relay-config".to_string(),
+            timestamp: ts2,
+            nonce: nonce2,
+            signature: sig2,
+            body: String::new(),
+        };
+        let env2 = encrypt_relay_envelope(
+            &e2ee_key,
+            "req",
+            room_id,
+            "req-blocked-1",
+            &pair_resp.device_id,
+            &serde_json::to_vec(&blocked_req).unwrap(),
+        )
+        .unwrap();
+        let blocked_resp_env = handle_relay_envelope(&state, room_id, env2).await.unwrap();
+        let blocked_plain =
+            decrypt_relay_envelope(&e2ee_key, "res", room_id, &blocked_resp_env).unwrap();
+        let blocked_inner: RelayInnerResponse = serde_json::from_slice(&blocked_plain).unwrap();
+        assert_eq!(blocked_inner.status, 403);
+
+        // 4. Wrong E2EE key is silently dropped (returns None)
+        let bad_key = pcon_protocol::generate_e2ee_key_b64();
+        let bad_env = encrypt_relay_envelope(
+            &bad_key,
+            "req",
+            room_id,
+            "req-bad-key",
+            &pair_resp.device_id,
+            b"{}",
+        )
+        .unwrap();
+        assert!(handle_relay_envelope(&state, room_id, bad_env).await.is_none());
 
         handle.shutdown();
         let _ = std::fs::remove_dir_all(tmp_dir);

@@ -4,7 +4,11 @@ import com.pcon.app.crypto.PconCrypto
 import com.pcon.app.network.WolSender
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Test
+import java.security.SecureRandom
+import java.util.Base64
+import javax.crypto.AEADBadTagException
 
 class PconProtocolTest {
 
@@ -47,6 +51,39 @@ class PconProtocolTest {
         for (rep in 0 until 16) {
             val slice = packet.copyOfRange(6 + rep * 6, 6 + (rep + 1) * 6)
             assertArrayEquals(mac, slice)
+        }
+    }
+
+    @Test
+    fun relayE2eeEnvelopeRoundtripAndAadTamperRejection() {
+        val rng = SecureRandom()
+        val key1 = Base64.getEncoder().encodeToString(ByteArray(32).also { rng.nextBytes(it) })
+        val key2 = Base64.getEncoder().encodeToString(ByteArray(32).also { rng.nextBytes(it) })
+        val roomId = "0123456789abcdef0123456789abcdef"
+        val reqId = "req-test-12345"
+        val deviceId = "550e8400-e29b-41d4-a716-446655440000"
+        val plaintext = """{"method":"GET","path":"/api/v1/status"}""".toByteArray(Charsets.UTF_8)
+
+        assertEquals(
+            "pcon-relay-v1|req|$roomId|$reqId|$deviceId",
+            String(PconCrypto.relayAad("req", roomId, reqId, deviceId), Charsets.UTF_8)
+        )
+
+        val env = PconCrypto.encryptRelayEnvelope(key1, "req", roomId, reqId, deviceId, plaintext)
+        val decrypted = PconCrypto.decryptRelayEnvelope(key1, "req", roomId, env)
+        assertArrayEquals(plaintext, decrypted)
+
+        // Wrong key must fail GCM tag verification
+        assertThrows(AEADBadTagException::class.java) {
+            PconCrypto.decryptRelayEnvelope(key2, "req", roomId, env)
+        }
+        // Reflection attack (direction req -> res) must fail AAD verification
+        assertThrows(AEADBadTagException::class.java) {
+            PconCrypto.decryptRelayEnvelope(key1, "res", roomId, env)
+        }
+        // Swapped deviceId must fail AAD verification
+        assertThrows(AEADBadTagException::class.java) {
+            PconCrypto.decryptRelayEnvelope(key1, "req", roomId, env.copy(deviceId = "other-device"))
         }
     }
 }
