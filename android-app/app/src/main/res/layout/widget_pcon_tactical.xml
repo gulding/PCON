@@ -184,14 +184,14 @@
             android:paddingVertical="6dp"
             android:visibility="gone">
 
-            <TextView
-                android:id="@+id/widget_timer_text"
+            <Chronometer
+                android:id="@+id/widget_timer_chronometer"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
+                android:countDown="true"
                 android:ellipsize="end"
                 android:maxLines="1"
-                android:text="Shutdown in 10s"
                 android:textColor="#FFFCD34D"
                 android:textSize="12sp"
                 android:textStyle="bold" />

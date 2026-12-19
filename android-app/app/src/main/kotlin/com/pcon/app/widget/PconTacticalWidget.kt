@@ -9,6 +9,7 @@ import android.content.Intent
 import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.SystemClock
 import android.view.View
 import android.widget.RemoteViews
 import android.widget.Toast
@@ -23,6 +24,7 @@ import com.pcon.app.model.StatusResponse
 import com.pcon.app.network.PconApiClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -103,6 +105,38 @@ class PconTacticalWidget : AppWidgetProvider() {
         @Volatile
         private var lastStatus: StatusResponse? = null
 
+        @Volatile
+        private var activeShutdownExecuteAtUnix: Long = 0L
+
+        @Volatile
+        private var postCountdownJob: Job? = null
+
+        private fun cancelPostCountdownWatcher() {
+            activeShutdownExecuteAtUnix = 0L
+            postCountdownJob?.cancel()
+            postCountdownJob = null
+        }
+
+        private fun scheduleShortCountdownCompletion(
+            context: Context,
+            pc: PcProfile,
+            executeAtUnix: Long,
+            delaySeconds: Long
+        ) {
+            cancelPostCountdownWatcher()
+            activeShutdownExecuteAtUnix = executeAtUnix
+            val appCtx = context.applicationContext
+            postCountdownJob = widgetScope.launch {
+                // Wait slightly past 00:00 so the Chronometer cleanly reaches 00:00 and flips to Offline
+                // instead of counting into negative values (-00:01, -00:02...)
+                delay((delaySeconds + 1L) * 1000L)
+                if (activeShutdownExecuteAtUnix == executeAtUnix) {
+                    activeShutdownExecuteAtUnix = 0L
+                    renderAll(appCtx, pc, ConnectionRoute.OFFLINE, null)
+                }
+            }
+        }
+
         internal fun verifyWidgetToken(context: Context, suppliedToken: String?): Boolean {
             if (suppliedToken.isNullOrBlank()) return false
             return suppliedToken == getOrCreateWidgetToken(context.applicationContext)
@@ -156,6 +190,7 @@ class PconTacticalWidget : AppWidgetProvider() {
                 }
 
                 ACTION_CANCEL_TIMER -> {
+                    cancelPostCountdownWatcher()
                     sendPowerAndUpdate(context, pc, PowerAction.CANCEL_SHUTDOWN, 0L)
                 }
             }
@@ -174,12 +209,13 @@ class PconTacticalWidget : AppWidgetProvider() {
                 onWifi = shouldTryLan(context)
             )
             res.onSuccess { (route, resp) ->
-                // Immediately show the Cancel bar on scheduled actions (e.g. 10s Shutdown) with zero delay
+                // Immediately show the live countdown Chronometer + Cancel bar with zero delay
                 if (resp.scheduled && delaySeconds > 0L) {
                     val nowUnix = System.currentTimeMillis() / 1000L
+                    val executeAt = nowUnix + delaySeconds
                     val syntheticPending = PendingAction(
                         action = action,
-                        executeAtUnix = nowUnix + delaySeconds,
+                        executeAtUnix = executeAt,
                         remainingSeconds = delaySeconds,
                         requestedBy = "Widget"
                     )
@@ -189,6 +225,9 @@ class PconTacticalWidget : AppWidgetProvider() {
                         version = ""
                     )).copy(pendingAction = syntheticPending)
                     renderAll(context, pc, route, optimisticStatus)
+                    if (delaySeconds <= 15L && action == PowerAction.SHUTDOWN) {
+                        scheduleShortCountdownCompletion(context, pc, executeAt, delaySeconds)
+                    }
                     val toastMsg = if (delaySeconds <= 15L) {
                         "Shutdown in ${delaySeconds}s — tap Cancel to abort"
                     } else {
@@ -198,6 +237,7 @@ class PconTacticalWidget : AppWidgetProvider() {
                     return
                 }
 
+                cancelPostCountdownWatcher()
                 showToast(context, resp.detail)
                 delay(350L)
                 refreshAndRender(context, showToast = false)
@@ -235,6 +275,9 @@ class PconTacticalWidget : AppWidgetProvider() {
             route: ConnectionRoute,
             status: StatusResponse?
         ) {
+            if (status?.pendingAction == null) {
+                cancelPostCountdownWatcher()
+            }
             lastStatus = if (profile != null) status else null
             val manager = AppWidgetManager.getInstance(context)
             val component = ComponentName(context, PconTacticalWidget::class.java)
@@ -267,6 +310,7 @@ class PconTacticalWidget : AppWidgetProvider() {
 
                 rv.setViewVisibility(R.id.widget_slot_telemetry, View.GONE)
                 rv.setViewVisibility(R.id.widget_slot_timer, View.GONE)
+                rv.setChronometer(R.id.widget_timer_chronometer, SystemClock.elapsedRealtime(), null, false)
                 rv.setViewVisibility(R.id.widget_slot_offline_wake, View.VISIBLE)
                 rv.setTextViewText(R.id.widget_slot_offline_wake, "Tap to Pair Windows PC")
                 rv.setOnClickPendingIntent(R.id.widget_slot_offline_wake, openAppIntent)
@@ -316,6 +360,7 @@ class PconTacticalWidget : AppWidgetProvider() {
                 !isOnline -> {
                     rv.setViewVisibility(R.id.widget_slot_telemetry, View.GONE)
                     rv.setViewVisibility(R.id.widget_slot_timer, View.GONE)
+                    rv.setChronometer(R.id.widget_timer_chronometer, SystemClock.elapsedRealtime(), null, false)
                     rv.setViewVisibility(R.id.widget_slot_offline_wake, View.VISIBLE)
                     rv.setTextViewText(R.id.widget_slot_offline_wake, "Wake ${profile.name}")
                     rv.setOnClickPendingIntent(
@@ -328,9 +373,13 @@ class PconTacticalWidget : AppWidgetProvider() {
                     rv.setViewVisibility(R.id.widget_slot_telemetry, View.GONE)
                     rv.setViewVisibility(R.id.widget_slot_offline_wake, View.GONE)
                     rv.setViewVisibility(R.id.widget_slot_timer, View.VISIBLE)
-                    rv.setTextViewText(
-                        R.id.widget_timer_text,
-                        "${pending.action.label} in ${formatCompactTime(pending.remainingSeconds)}"
+                    val baseElapsedMs = SystemClock.elapsedRealtime() + pending.remainingSeconds.coerceAtLeast(0L) * 1000L
+                    rv.setChronometerCountDown(R.id.widget_timer_chronometer, true)
+                    rv.setChronometer(
+                        R.id.widget_timer_chronometer,
+                        baseElapsedMs,
+                        "${pending.action.label} in %s",
+                        true
                     )
                     rv.setOnClickPendingIntent(
                         R.id.widget_btn_cancel_timer,
@@ -340,6 +389,7 @@ class PconTacticalWidget : AppWidgetProvider() {
 
                 else -> {
                     rv.setViewVisibility(R.id.widget_slot_timer, View.GONE)
+                    rv.setChronometer(R.id.widget_timer_chronometer, SystemClock.elapsedRealtime(), null, false)
                     rv.setViewVisibility(R.id.widget_slot_offline_wake, View.GONE)
                     rv.setViewVisibility(R.id.widget_slot_telemetry, View.VISIBLE)
 
@@ -480,18 +530,6 @@ class PconTacticalWidget : AppWidgetProvider() {
             return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-        }
-
-        private fun formatCompactTime(totalSeconds: Long): String {
-            val s = totalSeconds.coerceAtLeast(0L)
-            val h = s / 3600
-            val m = (s % 3600) / 60
-            val sec = s % 60
-            return when {
-                h > 0 -> "${h}h ${m}m"
-                m > 0 -> "${m}m ${sec}s"
-                else -> "${sec}s"
-            }
         }
     }
 }
