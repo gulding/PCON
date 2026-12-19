@@ -15,6 +15,7 @@
 -keep class com.pcon.app.MainActivity { *; }
 -keep class com.pcon.app.tiles.PconWakeTileService { *; }
 -keep class com.pcon.app.widget.PconTacticalWidget { *; }
+-keep class com.pcon.app.widget.WidgetActionActivity { *; }
 
 # Keep OkHttp / Conscrypt optional warnings quiet
 -dontwarn okhttp3.**

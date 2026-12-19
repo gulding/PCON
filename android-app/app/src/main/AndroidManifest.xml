@@ -29,6 +29,17 @@
             </intent-filter>
         </activity>
 
+        <!-- Invisible 1x1 foreground trampoline so widget taps have full network access on Android 15+/HyperOS -->
+        <activity
+            android:name=".widget.WidgetActionActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:finishOnTaskLaunch="true"
+            android:launchMode="singleInstance"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.PCON.WidgetAction" />
+
         <service
             android:name=".tiles.PconWakeTileService"
             android:exported="true"

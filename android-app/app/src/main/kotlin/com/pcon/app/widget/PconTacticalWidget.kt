@@ -35,7 +35,8 @@ import java.util.UUID
  * 4x2 Tactical PCON Home Screen Widget:
  * - Live PC status pill, CPU & RAM progress bars (or Offline Wake CTA / Active Timer Cancel bar)
  * - 1-tap Wake, Sleep, 30m Off, and 10-second Cancelable Shutdown
- * - Verified by an app-private token on explicit PendingIntents so external apps cannot spoof actions
+ * - Button taps launch WidgetActionActivity (invisible foreground trampoline) so Android 15/16
+ *   and Xiaomi HyperOS grant full network access instead of throwing background EPERM errors.
  */
 class PconTacticalWidget : AppWidgetProvider() {
 
@@ -57,16 +58,14 @@ class PconTacticalWidget : AppWidgetProvider() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action
         if (action in CUSTOM_ACTIONS) {
-            // Reject spoofed broadcasts from external apps using app-private token
-            val expectedToken = getOrCreateWidgetToken(context.applicationContext)
-            val suppliedToken = intent.getStringExtra(EXTRA_TOKEN)
-            if (suppliedToken != expectedToken) return
-
+            if (!verifyWidgetToken(context.applicationContext, intent.getStringExtra(EXTRA_TOKEN))) {
+                return
+            }
             val pendingResult = goAsync()
             val appCtx = context.applicationContext
             widgetScope.launch {
                 try {
-                    handleAction(appCtx, action!!)
+                    executeAction(appCtx, action!!)
                 } finally {
                     pendingResult.finish()
                 }
@@ -76,109 +75,6 @@ class PconTacticalWidget : AppWidgetProvider() {
         super.onReceive(context, intent)
     }
 
-    private suspend fun handleAction(context: Context, action: String) {
-        val pc = PcRepository(context).firstProfile()
-        if (pc == null) {
-            renderAll(context, null, ConnectionRoute.OFFLINE, null)
-            showToast(context, "Open PCON to pair a PC first")
-            return
-        }
-
-        when (action) {
-            ACTION_REFRESH -> {
-                refreshAndRender(context, showToast = false)
-            }
-
-            ACTION_WAKE -> {
-                val res = sharedApiClient.wakePc(pc, onWifi = isOnWifi(context))
-                showToast(context, res.getOrElse { it.message ?: "Wake failed" })
-                delay(2500L)
-                refreshAndRender(context, showToast = false)
-            }
-
-            ACTION_SLEEP -> {
-                sendPowerAndUpdate(context, pc, PowerAction.SLEEP, 0L)
-            }
-
-            ACTION_TIMER_30 -> {
-                sendPowerAndUpdate(context, pc, PowerAction.SHUTDOWN, 30L * 60L)
-            }
-
-            ACTION_SHUTDOWN_10 -> {
-                sendPowerAndUpdate(context, pc, PowerAction.SHUTDOWN, SHUTDOWN_GRACE_SECONDS)
-            }
-
-            ACTION_CANCEL_TIMER -> {
-                sendPowerAndUpdate(context, pc, PowerAction.CANCEL_SHUTDOWN, 0L)
-            }
-        }
-    }
-
-    private suspend fun sendPowerAndUpdate(
-        context: Context,
-        pc: PcProfile,
-        action: PowerAction,
-        delaySeconds: Long
-    ) {
-        val res = sharedApiClient.sendPowerAction(
-            profile = pc,
-            action = action,
-            delaySeconds = delaySeconds,
-            onWifi = shouldTryLan(context)
-        )
-        res.onSuccess { (route, resp) ->
-            // Immediately show the Cancel bar on scheduled actions (e.g. 10s Shutdown) with zero delay
-            if (resp.scheduled && delaySeconds > 0L) {
-                val nowUnix = System.currentTimeMillis() / 1000L
-                val syntheticPending = PendingAction(
-                    action = action,
-                    executeAtUnix = nowUnix + delaySeconds,
-                    remainingSeconds = delaySeconds,
-                    requestedBy = "Widget"
-                )
-                val optimisticStatus = (lastStatus ?: StatusResponse(
-                    pcName = pc.name,
-                    uptimeSeconds = 0L,
-                    version = ""
-                )).copy(pendingAction = syntheticPending)
-                renderAll(context, pc, route, optimisticStatus)
-                val toastMsg = if (delaySeconds <= 15L) {
-                    "Shutdown in ${delaySeconds}s — tap Cancel to abort"
-                } else {
-                    resp.detail
-                }
-                showToast(context, toastMsg)
-                return
-            }
-
-            showToast(context, resp.detail)
-            delay(350L)
-            refreshAndRender(context, showToast = false)
-        }.onFailure { err ->
-            showToast(context, err.message ?: "PC is offline")
-            refreshAndRender(context, showToast = false)
-        }
-    }
-
-    private suspend fun refreshAndRender(context: Context, showToast: Boolean) {
-        val pc = PcRepository(context).firstProfile()
-        if (pc == null) {
-            renderAll(context, null, ConnectionRoute.OFFLINE, null)
-            return
-        }
-        val (route, status) = sharedApiClient.fetchStatus(pc, onWifi = shouldTryLan(context))
-        renderAll(context, pc, route, status)
-        if (showToast) {
-            showToast(context, "${pc.name}: ${route.label}")
-        }
-    }
-
-    private suspend fun showToast(context: Context, msg: String) {
-        withContext(Dispatchers.Main) {
-            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-        }
-    }
-
     companion object {
         private const val ACTION_REFRESH = "com.pcon.app.widget.ACTION_REFRESH"
         private const val ACTION_WAKE = "com.pcon.app.widget.ACTION_WAKE"
@@ -186,7 +82,7 @@ class PconTacticalWidget : AppWidgetProvider() {
         private const val ACTION_TIMER_30 = "com.pcon.app.widget.ACTION_TIMER_30"
         private const val ACTION_SHUTDOWN_10 = "com.pcon.app.widget.ACTION_SHUTDOWN_10"
         private const val ACTION_CANCEL_TIMER = "com.pcon.app.widget.ACTION_CANCEL_TIMER"
-        private const val EXTRA_TOKEN = "pcon_widget_token"
+        internal const val EXTRA_TOKEN = "pcon_widget_token"
         private const val SHUTDOWN_GRACE_SECONDS = 10L
 
         private val CUSTOM_ACTIONS = setOf(
@@ -207,6 +103,11 @@ class PconTacticalWidget : AppWidgetProvider() {
         @Volatile
         private var lastStatus: StatusResponse? = null
 
+        internal fun verifyWidgetToken(context: Context, suppliedToken: String?): Boolean {
+            if (suppliedToken.isNullOrBlank()) return false
+            return suppliedToken == getOrCreateWidgetToken(context.applicationContext)
+        }
+
         private fun getOrCreateWidgetToken(context: Context): String {
             cachedToken?.let { return it }
             synchronized(this) {
@@ -219,6 +120,109 @@ class PconTacticalWidget : AppWidgetProvider() {
                 }
                 cachedToken = tok
                 return tok
+            }
+        }
+
+        internal suspend fun executeAction(context: Context, action: String) {
+            val pc = PcRepository(context).firstProfile()
+            if (pc == null) {
+                renderAll(context, null, ConnectionRoute.OFFLINE, null)
+                showToast(context, "Open PCON to pair a PC first")
+                return
+            }
+
+            when (action) {
+                ACTION_REFRESH -> {
+                    refreshAndRender(context, showToast = false)
+                }
+
+                ACTION_WAKE -> {
+                    val res = sharedApiClient.wakePc(pc, onWifi = isOnWifi(context))
+                    showToast(context, res.getOrElse { it.message ?: "Wake failed" })
+                    delay(2000L)
+                    refreshAndRender(context, showToast = false)
+                }
+
+                ACTION_SLEEP -> {
+                    sendPowerAndUpdate(context, pc, PowerAction.SLEEP, 0L)
+                }
+
+                ACTION_TIMER_30 -> {
+                    sendPowerAndUpdate(context, pc, PowerAction.SHUTDOWN, 30L * 60L)
+                }
+
+                ACTION_SHUTDOWN_10 -> {
+                    sendPowerAndUpdate(context, pc, PowerAction.SHUTDOWN, SHUTDOWN_GRACE_SECONDS)
+                }
+
+                ACTION_CANCEL_TIMER -> {
+                    sendPowerAndUpdate(context, pc, PowerAction.CANCEL_SHUTDOWN, 0L)
+                }
+            }
+        }
+
+        private suspend fun sendPowerAndUpdate(
+            context: Context,
+            pc: PcProfile,
+            action: PowerAction,
+            delaySeconds: Long
+        ) {
+            val res = sharedApiClient.sendPowerAction(
+                profile = pc,
+                action = action,
+                delaySeconds = delaySeconds,
+                onWifi = shouldTryLan(context)
+            )
+            res.onSuccess { (route, resp) ->
+                // Immediately show the Cancel bar on scheduled actions (e.g. 10s Shutdown) with zero delay
+                if (resp.scheduled && delaySeconds > 0L) {
+                    val nowUnix = System.currentTimeMillis() / 1000L
+                    val syntheticPending = PendingAction(
+                        action = action,
+                        executeAtUnix = nowUnix + delaySeconds,
+                        remainingSeconds = delaySeconds,
+                        requestedBy = "Widget"
+                    )
+                    val optimisticStatus = (lastStatus ?: StatusResponse(
+                        pcName = pc.name,
+                        uptimeSeconds = 0L,
+                        version = ""
+                    )).copy(pendingAction = syntheticPending)
+                    renderAll(context, pc, route, optimisticStatus)
+                    val toastMsg = if (delaySeconds <= 15L) {
+                        "Shutdown in ${delaySeconds}s — tap Cancel to abort"
+                    } else {
+                        resp.detail
+                    }
+                    showToast(context, toastMsg)
+                    return
+                }
+
+                showToast(context, resp.detail)
+                delay(350L)
+                refreshAndRender(context, showToast = false)
+            }.onFailure { err ->
+                showToast(context, "${action.label} failed: ${err.message ?: "PC unreachable"}")
+                refreshAndRender(context, showToast = false)
+            }
+        }
+
+        private suspend fun refreshAndRender(context: Context, showToast: Boolean) {
+            val pc = PcRepository(context).firstProfile()
+            if (pc == null) {
+                renderAll(context, null, ConnectionRoute.OFFLINE, null)
+                return
+            }
+            val (route, status) = sharedApiClient.fetchStatus(pc, onWifi = shouldTryLan(context))
+            renderAll(context, pc, route, status)
+            if (showToast) {
+                showToast(context, "${pc.name}: ${route.label}")
+            }
+        }
+
+        private suspend fun showToast(context: Context, msg: String) {
+            withContext(Dispatchers.Main) {
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
             }
         }
 
@@ -429,12 +433,19 @@ class PconTacticalWidget : AppWidgetProvider() {
             }
         }
 
+        /**
+         * Launches the invisible 1x1 WidgetActionActivity so Android 15+/HyperOS elevates the process
+         * to foreground before opening LAN/Relay sockets (prevents background EPERM failures).
+         */
         private fun actionPendingIntent(context: Context, action: String, reqCode: Int): PendingIntent {
-            val intent = Intent(context, PconTacticalWidget::class.java).apply {
+            val intent = Intent(context, WidgetActionActivity::class.java).apply {
                 this.action = action
                 putExtra(EXTRA_TOKEN, getOrCreateWidgetToken(context))
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_NO_ANIMATION or
+                    Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
             }
-            return PendingIntent.getBroadcast(
+            return PendingIntent.getActivity(
                 context,
                 reqCode,
                 intent,
