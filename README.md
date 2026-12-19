@@ -16,7 +16,7 @@ Remote power control and live telemetry for your Windows PC from your Android ph
 
 - **Full Power Control:** Wake (WoL), Shutdown, Force Off, Restart, Restart to BIOS/UEFI, Sleep, Hibernate, Lock, and cancellable Scheduled Timers (15m / 30m / 1h / 2h / custom).
 - **Live Telemetry & Tactical UI:** Real-time CPU % & RAM bars, live 1-second monotonic uptime & countdown tickers, draggable **Slide-to-Shutdown** (`Graceful | Force`), optional **Biometric/PIN** confirmation, and **Hide IP & MAC** privacy mode (with 5-second tap-to-peek).
-- **Home Screen & Quick Settings:** 4×2 dark Tactical Home Screen Widget (live status, CPU/RAM bars, Wake / Sleep / 30m Timer / Two-Tap Confirm Shutdown) plus an Android Quick Settings Wake Tile.
+- **Home Screen & Quick Settings:** 4×2 dark Tactical Home Screen Widget (live status, CPU/RAM bars, 1-tap Wake / Sleep / 30m Timer / 10s Cancelable Shutdown) plus an Android Quick Settings Wake Tile.
 - **Automatic LAN → Cloud Relay Failover:** Uses direct local LAN on home Wi-Fi and seamlessly switches to your personal **Zero-Trust E2EE Cloudflare Relay** (`Online · Relay`) on 4G/5G — auto-synced over LAN with zero manual key entry.
 - **Ultra-Light PC Service:** Runs as an ACL-locked Windows Service (`%ProgramData%\PCON\pcon-agent.exe`) with a capped 2-worker Tokio runtime, on-demand Win32 telemetry (zero background polling when idle), and Cloudflare WebSocket Hibernation (`~2–3 MB` private RAM, `0.0%` idle CPU).
 

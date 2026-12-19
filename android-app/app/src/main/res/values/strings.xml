@@ -2,5 +2,5 @@
     <string name="app_name">PCON</string>
     <string name="tile_wake_label">Wake PC (PCON)</string>
     <string name="widget_tactical_label">PCON Tactical (4×2)</string>
-    <string name="widget_tactical_desc">Live PC status, CPU &amp; RAM bars, Wake, Sleep, 30m Timer &amp; 2-tap Shutdown.</string>
+    <string name="widget_tactical_desc">Live PC status, CPU &amp; RAM bars, 1-tap Wake, Sleep, 30m Off &amp; 10s Cancelable Shutdown.</string>
 </resources>

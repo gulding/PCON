@@ -9,7 +9,6 @@ import android.content.Intent
 import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
-import android.os.SystemClock
 import android.view.View
 import android.widget.RemoteViews
 import android.widget.Toast
@@ -18,13 +17,12 @@ import com.pcon.app.R
 import com.pcon.app.data.PcRepository
 import com.pcon.app.model.ConnectionRoute
 import com.pcon.app.model.PcProfile
+import com.pcon.app.model.PendingAction
 import com.pcon.app.model.PowerAction
 import com.pcon.app.model.StatusResponse
 import com.pcon.app.network.PconApiClient
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -35,8 +33,8 @@ import java.util.UUID
 
 /**
  * 4x2 Tactical PCON Home Screen Widget:
- * - Live PC status pill, CPU & RAM progress bars (or Offline Wake CTA / Active Timer / 5s Shutdown Confirm bar)
- * - Quick actions: Wake, Sleep, 30m Off, and Two-Tap Confirm Shutdown
+ * - Live PC status pill, CPU & RAM progress bars (or Offline Wake CTA / Active Timer Cancel bar)
+ * - 1-tap Wake, Sleep, 30m Off, and 10-second Cancelable Shutdown
  * - Verified by an app-private token on explicit PendingIntents so external apps cannot spoof actions
  */
 class PconTacticalWidget : AppWidgetProvider() {
@@ -66,18 +64,12 @@ class PconTacticalWidget : AppWidgetProvider() {
 
             val pendingResult = goAsync()
             val appCtx = context.applicationContext
-            val job = widgetScope.launch {
+            widgetScope.launch {
                 try {
                     handleAction(appCtx, action!!)
-                } catch (_: CancellationException) {
-                    // Normal cancellation when user confirms/cancels before 5s auto-expire
                 } finally {
                     pendingResult.finish()
                 }
-            }
-            if (action == ACTION_SHUTDOWN_TAP && !isConfirmArmed()) {
-                confirmCountdownJob?.cancel()
-                confirmCountdownJob = job
             }
             return
         }
@@ -87,7 +79,6 @@ class PconTacticalWidget : AppWidgetProvider() {
     private suspend fun handleAction(context: Context, action: String) {
         val pc = PcRepository(context).firstProfile()
         if (pc == null) {
-            clearConfirmState()
             renderAll(context, null, ConnectionRoute.OFFLINE, null)
             showToast(context, "Open PCON to pair a PC first")
             return
@@ -95,12 +86,10 @@ class PconTacticalWidget : AppWidgetProvider() {
 
         when (action) {
             ACTION_REFRESH -> {
-                clearConfirmState()
                 refreshAndRender(context, showToast = false)
             }
 
             ACTION_WAKE -> {
-                clearConfirmState()
                 val res = sharedApiClient.wakePc(pc, onWifi = isOnWifi(context))
                 showToast(context, res.getOrElse { it.message ?: "Wake failed" })
                 delay(2500L)
@@ -108,70 +97,20 @@ class PconTacticalWidget : AppWidgetProvider() {
             }
 
             ACTION_SLEEP -> {
-                clearConfirmState()
                 sendPowerAndUpdate(context, pc, PowerAction.SLEEP, 0L)
             }
 
             ACTION_TIMER_30 -> {
-                clearConfirmState()
                 sendPowerAndUpdate(context, pc, PowerAction.SHUTDOWN, 30L * 60L)
             }
 
+            ACTION_SHUTDOWN_10 -> {
+                sendPowerAndUpdate(context, pc, PowerAction.SHUTDOWN, SHUTDOWN_GRACE_SECONDS)
+            }
+
             ACTION_CANCEL_TIMER -> {
-                clearConfirmState()
                 sendPowerAndUpdate(context, pc, PowerAction.CANCEL_SHUTDOWN, 0L)
             }
-
-            ACTION_SHUTDOWN_TAP -> {
-                if (isConfirmArmed()) {
-                    // 2nd tap within 5s window -> execute graceful Shutdown
-                    clearConfirmState()
-                    sendPowerAndUpdate(context, pc, PowerAction.SHUTDOWN, 0L)
-                } else {
-                    armShutdownConfirm(context, pc)
-                }
-            }
-
-            ACTION_SHUTDOWN_CONFIRM -> {
-                if (isConfirmArmed()) {
-                    clearConfirmState()
-                    sendPowerAndUpdate(context, pc, PowerAction.SHUTDOWN, 0L)
-                } else {
-                    // Stale tap after expiry — never execute unexpectedly
-                    renderAll(context, pc, effectiveOnlineRoute(), lastStatus)
-                }
-            }
-
-            ACTION_CANCEL_SHUTDOWN_CONFIRM -> {
-                clearConfirmState()
-                renderAll(context, pc, effectiveOnlineRoute(), lastStatus)
-            }
-        }
-    }
-
-    /**
-     * Arms a 5-second red confirmation bar right inside the widget so accidental thumb taps
-     * never shut down the PC. Counts down smoothly and auto-reverts if ignored.
-     */
-    private suspend fun armShutdownConfirm(context: Context, pc: PcProfile) {
-        val armedRoute = effectiveOnlineRoute()
-        val expiresAt = SystemClock.elapsedRealtime() + CONFIRM_WINDOW_MS
-        shutdownConfirmExpiresAtMs = expiresAt
-        renderAll(context, pc, armedRoute, lastStatus)
-
-        // Tick down 5s -> 1s while keeping goAsync() well inside Android's 10s BroadcastReceiver limit
-        repeat(5) {
-            delay(1000L)
-            if (shutdownConfirmExpiresAtMs != expiresAt) return
-            if (SystemClock.elapsedRealtime() < expiresAt) {
-                renderAll(context, pc, armedRoute, lastStatus)
-            }
-        }
-
-        if (shutdownConfirmExpiresAtMs == expiresAt) {
-            shutdownConfirmExpiresAtMs = 0L
-            confirmCountdownJob = null
-            renderAll(context, pc, armedRoute, lastStatus)
         }
     }
 
@@ -187,13 +126,38 @@ class PconTacticalWidget : AppWidgetProvider() {
             delaySeconds = delaySeconds,
             onWifi = shouldTryLan(context)
         )
-        val msg = res.fold(
-            onSuccess = { (_, resp) -> resp.detail },
-            onFailure = { err -> err.message ?: "PC is offline" }
-        )
-        showToast(context, msg)
-        delay(450L)
-        refreshAndRender(context, showToast = false)
+        res.onSuccess { (route, resp) ->
+            // Immediately show the Cancel bar on scheduled actions (e.g. 10s Shutdown) with zero delay
+            if (resp.scheduled && delaySeconds > 0L) {
+                val nowUnix = System.currentTimeMillis() / 1000L
+                val syntheticPending = PendingAction(
+                    action = action,
+                    executeAtUnix = nowUnix + delaySeconds,
+                    remainingSeconds = delaySeconds,
+                    requestedBy = "Widget"
+                )
+                val optimisticStatus = (lastStatus ?: StatusResponse(
+                    pcName = pc.name,
+                    uptimeSeconds = 0L,
+                    version = ""
+                )).copy(pendingAction = syntheticPending)
+                renderAll(context, pc, route, optimisticStatus)
+                val toastMsg = if (delaySeconds <= 15L) {
+                    "Shutdown in ${delaySeconds}s — tap Cancel to abort"
+                } else {
+                    resp.detail
+                }
+                showToast(context, toastMsg)
+                return
+            }
+
+            showToast(context, resp.detail)
+            delay(350L)
+            refreshAndRender(context, showToast = false)
+        }.onFailure { err ->
+            showToast(context, err.message ?: "PC is offline")
+            refreshAndRender(context, showToast = false)
+        }
     }
 
     private suspend fun refreshAndRender(context: Context, showToast: Boolean) {
@@ -220,22 +184,18 @@ class PconTacticalWidget : AppWidgetProvider() {
         private const val ACTION_WAKE = "com.pcon.app.widget.ACTION_WAKE"
         private const val ACTION_SLEEP = "com.pcon.app.widget.ACTION_SLEEP"
         private const val ACTION_TIMER_30 = "com.pcon.app.widget.ACTION_TIMER_30"
+        private const val ACTION_SHUTDOWN_10 = "com.pcon.app.widget.ACTION_SHUTDOWN_10"
         private const val ACTION_CANCEL_TIMER = "com.pcon.app.widget.ACTION_CANCEL_TIMER"
-        private const val ACTION_SHUTDOWN_TAP = "com.pcon.app.widget.ACTION_SHUTDOWN_TAP"
-        private const val ACTION_SHUTDOWN_CONFIRM = "com.pcon.app.widget.ACTION_SHUTDOWN_CONFIRM"
-        private const val ACTION_CANCEL_SHUTDOWN_CONFIRM = "com.pcon.app.widget.ACTION_CANCEL_SHUTDOWN_CONFIRM"
         private const val EXTRA_TOKEN = "pcon_widget_token"
-        private const val CONFIRM_WINDOW_MS = 5200L
+        private const val SHUTDOWN_GRACE_SECONDS = 10L
 
         private val CUSTOM_ACTIONS = setOf(
             ACTION_REFRESH,
             ACTION_WAKE,
             ACTION_SLEEP,
             ACTION_TIMER_30,
-            ACTION_CANCEL_TIMER,
-            ACTION_SHUTDOWN_TAP,
-            ACTION_SHUTDOWN_CONFIRM,
-            ACTION_CANCEL_SHUTDOWN_CONFIRM
+            ACTION_SHUTDOWN_10,
+            ACTION_CANCEL_TIMER
         )
 
         private val widgetScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -245,28 +205,7 @@ class PconTacticalWidget : AppWidgetProvider() {
         private var cachedToken: String? = null
 
         @Volatile
-        private var lastRoute: ConnectionRoute = ConnectionRoute.OFFLINE
-
-        @Volatile
         private var lastStatus: StatusResponse? = null
-
-        @Volatile
-        private var shutdownConfirmExpiresAtMs: Long = 0L
-
-        @Volatile
-        private var confirmCountdownJob: Job? = null
-
-        private fun isConfirmArmed(): Boolean =
-            SystemClock.elapsedRealtime() < shutdownConfirmExpiresAtMs
-
-        private fun clearConfirmState() {
-            shutdownConfirmExpiresAtMs = 0L
-            confirmCountdownJob?.cancel()
-            confirmCountdownJob = null
-        }
-
-        private fun effectiveOnlineRoute(): ConnectionRoute =
-            if (lastRoute != ConnectionRoute.OFFLINE) lastRoute else ConnectionRoute.LAN
 
         private fun getOrCreateWidgetToken(context: Context): String {
             cachedToken?.let { return it }
@@ -292,14 +231,7 @@ class PconTacticalWidget : AppWidgetProvider() {
             route: ConnectionRoute,
             status: StatusResponse?
         ) {
-            if (profile != null) {
-                lastRoute = route
-                lastStatus = status
-            } else {
-                lastRoute = ConnectionRoute.OFFLINE
-                lastStatus = null
-            }
-
+            lastStatus = if (profile != null) status else null
             val manager = AppWidgetManager.getInstance(context)
             val component = ComponentName(context, PconTacticalWidget::class.java)
             val ids = manager.getAppWidgetIds(component)
@@ -331,17 +263,15 @@ class PconTacticalWidget : AppWidgetProvider() {
 
                 rv.setViewVisibility(R.id.widget_slot_telemetry, View.GONE)
                 rv.setViewVisibility(R.id.widget_slot_timer, View.GONE)
-                rv.setViewVisibility(R.id.widget_slot_confirm_shutdown, View.GONE)
                 rv.setViewVisibility(R.id.widget_slot_offline_wake, View.VISIBLE)
                 rv.setTextViewText(R.id.widget_slot_offline_wake, "Tap to Pair Windows PC")
                 rv.setOnClickPendingIntent(R.id.widget_slot_offline_wake, openAppIntent)
 
-                styleButtons(context, rv, online = false, hasProfile = false, shutdownArmed = false)
+                styleButtons(context, rv, online = false, hasProfile = false)
                 return rv
             }
 
             val isOnline = route != ConnectionRoute.OFFLINE
-            val confirmArmed = isOnline && isConfirmArmed()
             val pending = status?.pendingAction
 
             rv.setTextViewText(R.id.widget_pc_name, profile.name)
@@ -353,13 +283,6 @@ class PconTacticalWidget : AppWidgetProvider() {
                     rv.setTextViewText(R.id.widget_status_pill, "Offline")
                     rv.setTextColor(R.id.widget_status_pill, Color.parseColor("#94A3B8"))
                     rv.setInt(R.id.widget_status_pill, "setBackgroundResource", R.drawable.bg_widget_pill_offline)
-                }
-
-                confirmArmed -> {
-                    rv.setImageViewResource(R.id.widget_status_dot, R.drawable.dot_widget_danger)
-                    rv.setTextViewText(R.id.widget_status_pill, "Confirm Off")
-                    rv.setTextColor(R.id.widget_status_pill, Color.parseColor("#FCA5A5"))
-                    rv.setInt(R.id.widget_status_pill, "setBackgroundResource", R.drawable.bg_widget_pill_danger)
                 }
 
                 pending != null -> {
@@ -384,12 +307,11 @@ class PconTacticalWidget : AppWidgetProvider() {
                 }
             }
 
-            // Middle dynamic slot: Offline Wake -> Shutdown Confirm -> Active Timer -> Telemetry Bars
+            // Middle dynamic slot: Offline Wake -> Active Timer -> Telemetry Bars
             when {
                 !isOnline -> {
                     rv.setViewVisibility(R.id.widget_slot_telemetry, View.GONE)
                     rv.setViewVisibility(R.id.widget_slot_timer, View.GONE)
-                    rv.setViewVisibility(R.id.widget_slot_confirm_shutdown, View.GONE)
                     rv.setViewVisibility(R.id.widget_slot_offline_wake, View.VISIBLE)
                     rv.setTextViewText(R.id.widget_slot_offline_wake, "Wake ${profile.name}")
                     rv.setOnClickPendingIntent(
@@ -398,28 +320,9 @@ class PconTacticalWidget : AppWidgetProvider() {
                     )
                 }
 
-                confirmArmed -> {
-                    val remainingSecs = ((shutdownConfirmExpiresAtMs - SystemClock.elapsedRealtime() + 700L) / 1000L)
-                        .coerceIn(1L, 5L)
-                    rv.setViewVisibility(R.id.widget_slot_telemetry, View.GONE)
-                    rv.setViewVisibility(R.id.widget_slot_timer, View.GONE)
-                    rv.setViewVisibility(R.id.widget_slot_offline_wake, View.GONE)
-                    rv.setViewVisibility(R.id.widget_slot_confirm_shutdown, View.VISIBLE)
-                    rv.setTextViewText(R.id.widget_confirm_text, "Shut down PC? (${remainingSecs}s)")
-                    rv.setOnClickPendingIntent(
-                        R.id.widget_btn_confirm_shutdown,
-                        actionPendingIntent(context, ACTION_SHUTDOWN_CONFIRM, 107)
-                    )
-                    rv.setOnClickPendingIntent(
-                        R.id.widget_btn_cancel_shutdown,
-                        actionPendingIntent(context, ACTION_CANCEL_SHUTDOWN_CONFIRM, 108)
-                    )
-                }
-
                 pending != null -> {
                     rv.setViewVisibility(R.id.widget_slot_telemetry, View.GONE)
                     rv.setViewVisibility(R.id.widget_slot_offline_wake, View.GONE)
-                    rv.setViewVisibility(R.id.widget_slot_confirm_shutdown, View.GONE)
                     rv.setViewVisibility(R.id.widget_slot_timer, View.VISIBLE)
                     rv.setTextViewText(
                         R.id.widget_timer_text,
@@ -434,7 +337,6 @@ class PconTacticalWidget : AppWidgetProvider() {
                 else -> {
                     rv.setViewVisibility(R.id.widget_slot_timer, View.GONE)
                     rv.setViewVisibility(R.id.widget_slot_offline_wake, View.GONE)
-                    rv.setViewVisibility(R.id.widget_slot_confirm_shutdown, View.GONE)
                     rv.setViewVisibility(R.id.widget_slot_telemetry, View.VISIBLE)
 
                     val t = status?.telemetry
@@ -470,7 +372,7 @@ class PconTacticalWidget : AppWidgetProvider() {
                 }
             }
 
-            styleButtons(context, rv, online = isOnline, hasProfile = true, shutdownArmed = confirmArmed)
+            styleButtons(context, rv, online = isOnline, hasProfile = true)
             return rv
         }
 
@@ -478,8 +380,7 @@ class PconTacticalWidget : AppWidgetProvider() {
             context: Context,
             rv: RemoteViews,
             online: Boolean,
-            hasProfile: Boolean,
-            shutdownArmed: Boolean
+            hasProfile: Boolean
         ) {
             val openApp = openAppPendingIntent(context)
 
@@ -505,19 +406,12 @@ class PconTacticalWidget : AppWidgetProvider() {
                 rv.setTextColor(R.id.widget_btn_timer30, Color.parseColor("#F59E0B"))
                 rv.setOnClickPendingIntent(R.id.widget_btn_timer30, actionPendingIntent(context, ACTION_TIMER_30, 203))
 
-                // 4. Shutdown (Two-Tap Confirm)
-                if (shutdownArmed) {
-                    rv.setInt(R.id.widget_btn_shutdown, "setBackgroundResource", R.drawable.bg_widget_btn_red_armed)
-                    rv.setTextColor(R.id.widget_btn_shutdown, Color.WHITE)
-                    rv.setTextViewText(R.id.widget_btn_shutdown, "Confirm?")
-                } else {
-                    rv.setInt(R.id.widget_btn_shutdown, "setBackgroundResource", R.drawable.bg_widget_btn_red)
-                    rv.setTextColor(R.id.widget_btn_shutdown, Color.parseColor("#F87171"))
-                    rv.setTextViewText(R.id.widget_btn_shutdown, "Shutdown")
-                }
+                // 4. 10s Cancelable Shutdown
+                rv.setInt(R.id.widget_btn_shutdown, "setBackgroundResource", R.drawable.bg_widget_btn_red)
+                rv.setTextColor(R.id.widget_btn_shutdown, Color.parseColor("#F87171"))
                 rv.setOnClickPendingIntent(
                     R.id.widget_btn_shutdown,
-                    actionPendingIntent(context, ACTION_SHUTDOWN_TAP, 204)
+                    actionPendingIntent(context, ACTION_SHUTDOWN_10, 204)
                 )
             } else {
                 val muted = Color.parseColor("#475569")
@@ -531,7 +425,6 @@ class PconTacticalWidget : AppWidgetProvider() {
 
                 rv.setInt(R.id.widget_btn_shutdown, "setBackgroundResource", R.drawable.bg_widget_btn_disabled)
                 rv.setTextColor(R.id.widget_btn_shutdown, muted)
-                rv.setTextViewText(R.id.widget_btn_shutdown, "Shutdown")
                 rv.setOnClickPendingIntent(R.id.widget_btn_shutdown, openApp)
             }
         }
