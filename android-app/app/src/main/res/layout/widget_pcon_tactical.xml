@@ -222,9 +222,61 @@
             android:textSize="13sp"
             android:textStyle="bold"
             android:visibility="gone" />
+
+        <!-- State D: Two-Tap Shutdown Confirmation Strip (5s auto-expire) -->
+        <LinearLayout
+            android:id="@+id/widget_slot_confirm_shutdown"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center_vertical"
+            android:background="@drawable/bg_widget_confirm_bar"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="10dp"
+            android:paddingVertical="6dp"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/widget_confirm_text"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:text="Shut down PC? (5s)"
+                android:textColor="#FFFCA5A5"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/widget_btn_confirm_shutdown"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:background="@drawable/bg_widget_btn_red_armed"
+                android:paddingHorizontal="10dp"
+                android:paddingVertical="4dp"
+                android:text="Confirm"
+                android:textColor="#FFFFFFFF"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/widget_btn_cancel_shutdown"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/bg_widget_refresh"
+                android:paddingHorizontal="8dp"
+                android:paddingVertical="4dp"
+                android:text="✕"
+                android:textColor="#FFCBD5E1"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+        </LinearLayout>
     </FrameLayout>
 
-    <!-- Row 3: 4 Quick Action Buttons (Wake | Lock | Sleep | 30m Off) -->
+    <!-- Row 3: 4 Quick Action Buttons (Wake | Sleep | 30m Off | Shutdown) -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -241,20 +293,6 @@
             android:maxLines="1"
             android:text="Wake"
             android:textColor="#FF22C55E"
-            android:textSize="12sp"
-            android:textStyle="bold" />
-
-        <TextView
-            android:id="@+id/widget_btn_lock"
-            android:layout_width="0dp"
-            android:layout_height="36dp"
-            android:layout_marginEnd="6dp"
-            android:layout_weight="1"
-            android:background="@drawable/bg_widget_btn_indigo"
-            android:gravity="center"
-            android:maxLines="1"
-            android:text="Lock"
-            android:textColor="#FF818CF8"
             android:textSize="12sp"
             android:textStyle="bold" />
 
@@ -276,6 +314,7 @@
             android:id="@+id/widget_btn_timer30"
             android:layout_width="0dp"
             android:layout_height="36dp"
+            android:layout_marginEnd="6dp"
             android:layout_weight="1"
             android:background="@drawable/bg_widget_btn_amber"
             android:gravity="center"
@@ -283,6 +322,20 @@
             android:text="30m Off"
             android:textColor="#FFF59E0B"
             android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/widget_btn_shutdown"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_widget_btn_red"
+            android:ellipsize="end"
+            android:gravity="center"
+            android:maxLines="1"
+            android:text="Shutdown"
+            android:textColor="#FFF87171"
+            android:textSize="11sp"
             android:textStyle="bold" />
     </LinearLayout>
 </LinearLayout>
